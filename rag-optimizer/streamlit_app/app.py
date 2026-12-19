@@ -1,12 +1,12 @@
-import streamlit as st
-from PIL import Image
-import io
-import requests
-import json
+import html
+import os
 import time
 
+import requests
+import streamlit as st
+
 # Configuration
-API_GATEWAY_URL = "http://localhost:8000"
+API_GATEWAY_URL = os.getenv("API_GATEWAY_URL", "http://localhost:8000")
 
 st.set_page_config(page_title="RAG Optimizer Chatbot", layout="wide")
 
@@ -134,9 +134,9 @@ if submitted and user_input:
 st.markdown('<div class="chat-container">', unsafe_allow_html=True)
 for msg in st.session_state.chat_history:
     if msg["role"] == "user":
-        st.markdown(f'<div class="user-msg">{msg["content"]}</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="user-msg">{html.escape(msg["content"])}</div>', unsafe_allow_html=True)
     else:
-        content = msg["content"]
+        content = html.escape(msg["content"])
         st.markdown(f'<div class="bot-msg">{content}', unsafe_allow_html=True)
         if "latency_ms" in msg:
             st.markdown(

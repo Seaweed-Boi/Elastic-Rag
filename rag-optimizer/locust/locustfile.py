@@ -1,5 +1,6 @@
+import random
+
 from locust import HttpUser, task, between
-import json
 
 SAMPLE_QUERIES = [
     "What is recursion in computer science?",
@@ -19,8 +20,8 @@ class ChatbotUser(HttpUser):
 
     @task
     def send_rag_query(self):
-        """Send a query to the RL-RAG API gateway."""
-        query = SAMPLE_QUERIES[hash(self) % len(SAMPLE_QUERIES)]
+        """Send a query to the API gateway."""
+        query = random.choice(SAMPLE_QUERIES)
         self.client.post(
             "/query",
             json={"query": query},
