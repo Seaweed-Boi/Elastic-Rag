@@ -2,8 +2,8 @@
 Quick mock LLM service for local testing.
 Simulates real LLM response with deterministic answers.
 """
-import os
-from fastapi import FastAPI, HTTPException
+import re
+from fastapi import FastAPI
 from pydantic import BaseModel
 import time
 from health import router as health_router
@@ -37,7 +37,7 @@ MOCK_RESPONSES = {
 # Health endpoints are now in health.py router
 
 @app.post("/generate", response_model=GenerateResponse)
-async def generate_response(request: GenerateRequest):
+def generate_response(request: GenerateRequest):
     """
     Generate a response by matching keywords in the prompt
     against a mock knowledge base.
@@ -48,11 +48,12 @@ async def generate_response(request: GenerateRequest):
     text = request.prompt or request.query or ""
     
     # Find best matching response based on keywords
-    text_lower = text.lower()
+    # Only look at the question, so words in the instructions or context don't match
+    text_lower = text.rsplit("USER QUESTION:", 1)[-1].lower()
     answer = MOCK_RESPONSES["default"]
     
     for keyword, response in MOCK_RESPONSES.items():
-        if keyword in text_lower:
+        if re.search(rf"\b{re.escape(keyword)}s?\b", text_lower):
             answer = response
             break
     

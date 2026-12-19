@@ -40,9 +40,10 @@ async def ready():
     except Exception as e:
         checks["redis"] = {"status": "down", "error": str(e)}
     
-    # Check Mock LLM service
-    llm_url = os.getenv("LLM_SERVICE_URL", "http://mock_llm:8000")
-    checks["mock_llm"] = await _check_http(f"{llm_url}/health")
+    # Check the mock LLM, unless a real LLM API is configured
+    if not os.getenv("LLM_API_BASE"):
+        llm_url = os.getenv("LLM_SERVICE_URL", "http://mock_llm:8000")
+        checks["mock_llm"] = await _check_http(f"{llm_url}/live")
     
     if any(c["status"] == "down" for c in checks.values()):
         return JSONResponse(content={"status": "down", "checks": checks, "service": SERVICE_NAME}, status_code=503)
