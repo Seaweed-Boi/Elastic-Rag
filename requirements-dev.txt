@@ -1,0 +1,5 @@
+-r services/api_gateway/requirements.txt
+-r services/llm_generator/requirements.txt
+-r services/retriever_service/requirements.txt
+pytest==9.2.0
+fakeredis==2.41.0
