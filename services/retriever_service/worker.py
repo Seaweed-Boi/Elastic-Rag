@@ -118,13 +118,13 @@ def worker_loop(r: redis.Redis, qdrant_client: QdrantClient):
                 # 2. Perform Vector Search (the core retrieval step using Qdrant)
                 start_time = time.time()
                 
-                search_result = qdrant_client.search(
+                search_result = qdrant_client.query_points(
                     collection_name=QDRANT_COLLECTION,
-                    query_vector=job.vector, # The encoded vector from the encoder service
+                    query=job.vector, # The encoded vector from the encoder service
                     limit=K_HITS,
                     with_payload=True, # Ensure we get the document text
                     score_threshold=0.5 # Optional: Filter out low-relevance results
-                )
+                ).points
                 
                 # Extract the document text from the payload
                 retrieved_docs = [hit.payload['document'] for hit in search_result]

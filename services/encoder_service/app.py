@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from dotenv import load_dotenv
 from typing import Any, Dict
-from app.health import router as health_router
+from health import router as health_router
 # We'll lazily import heavy libs inside functions to avoid startup crashes in constrained
 # environments. This module runs both an HTTP /encode endpoint and a background
 # Redis-backed worker that listens on `job:encoder_in` and writes to `job:retriever_in`.
@@ -83,12 +83,13 @@ async def encoder_worker_loop(poll_interval: float = 1.0):
         return
 
     # Load model once
-    model = load_model()
+    model = await asyncio.to_thread(load_model)
     if model is None:
         print("Encoder worker: model could not be loaded; worker will retry every 10s")
     while True:
         try:
-            item = redis.brpop("job:encoder_in", timeout=5)
+            # Run blocking calls in a thread so the HTTP endpoints (e.g. /live) stay responsive
+            item = await asyncio.to_thread(redis.brpop, "job:encoder_in", timeout=5)
             if not item:
                 await asyncio.sleep(poll_interval)
                 continue
@@ -112,13 +113,13 @@ async def encoder_worker_loop(poll_interval: float = 1.0):
 
             # Ensure model is loaded
             if model is None:
-                model = load_model()
+                model = await asyncio.to_thread(load_model)
                 if model is None:
                     # push an error status to completion and skip
                     redis.set(f"job:completion:{job_id}", json.dumps({"error": "model unavailable"}))
                     continue
 
-            vec = model.encode(text, convert_to_tensor=False)
+            vec = await asyncio.to_thread(model.encode, text, convert_to_tensor=False)
             # Use the key `query` for the original text so downstream services (retriever)
             # which expect `query` (per the RAGJob model) can validate/parse the payload.
             payload = {"job_id": job_id, "vector": vec.tolist(), "query": text, "selected_replica": job.get("selected_replica")}

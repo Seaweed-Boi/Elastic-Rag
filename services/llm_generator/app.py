@@ -5,7 +5,7 @@ import requests
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from dotenv import load_dotenv
-from app.health import router as health_router
+from health import router as health_router
 # --- Configuration ---
 load_dotenv()
 # LLM service details (from .env/docker-compose)

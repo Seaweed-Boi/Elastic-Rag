@@ -6,7 +6,7 @@ import os
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 import time
-from app.health import router as health_router
+from health import router as health_router
 app = FastAPI(title="Mock LLM Service", version="1.0")
 
 app.include_router(health_router)

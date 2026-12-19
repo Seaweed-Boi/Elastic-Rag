@@ -4,7 +4,7 @@ WORKDIR /app
 
 # Install minimal system deps for common Python packages
 RUN apt-get update \
-	&& apt-get install -y --no-install-recommends gcc build-essential \
+	&& apt-get install -y --no-install-recommends gcc build-essential curl \
 	&& rm -rf /var/lib/apt/lists/*
 
 # Copy and install service-specific requirements (build context is the service folder)
