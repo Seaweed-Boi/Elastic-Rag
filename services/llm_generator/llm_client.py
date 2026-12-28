@@ -20,11 +20,20 @@ class LLMError(RuntimeError):
     pass
 
 
-def _post(url: str, payload: dict, headers: dict | None = None) -> dict:
-    """POST with retries for temporary failures: network errors, 429 and 5xx."""
+def _post(url: str, payload: dict, headers: dict | None = None, deadline: float | None = None) -> dict:
+    """POST with retries for temporary failures: network errors, 429 and 5xx.
+
+    With a deadline (wall-clock time), no attempt runs past it.
+    """
+    error = "LLM call skipped: the job's deadline has passed"
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        timeout = TIMEOUT
+        if deadline is not None:
+            timeout = min(TIMEOUT, deadline - time.time())
+            if timeout <= 0:
+                break
         try:
-            response = requests.post(url, json=payload, headers=headers, timeout=TIMEOUT)
+            response = requests.post(url, json=payload, headers=headers, timeout=timeout)
             if response.ok:
                 return response.json()
             error = f"LLM returned HTTP {response.status_code}"
@@ -37,7 +46,7 @@ def _post(url: str, payload: dict, headers: dict | None = None) -> dict:
     raise LLMError(error)
 
 
-def generate(prompt: str, job_id: str = "") -> str:
+def generate(prompt: str, job_id: str = "", deadline: float | None = None) -> str:
     if API_BASE:
         if not MODEL:
             raise LLMError("LLM_MODEL must be set when LLM_API_BASE is set")
@@ -45,13 +54,16 @@ def generate(prompt: str, job_id: str = "") -> str:
             f"{API_BASE}/chat/completions",
             {"model": MODEL, "messages": [{"role": "user", "content": prompt}]},
             {"Authorization": f"Bearer {API_KEY}"} if API_KEY else None,
+            deadline,
         )
         try:
             answer = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMError("LLM returned an unexpected response format") from exc
     else:
-        answer = _post(f"{MOCK_URL}/generate", {"prompt": prompt, "job_id": job_id}).get("answer")
+        answer = _post(
+            f"{MOCK_URL}/generate", {"prompt": prompt, "job_id": job_id}, deadline=deadline
+        ).get("answer")
     if not answer:
         raise LLMError("LLM returned an empty answer")
     return answer

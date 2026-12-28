@@ -2,7 +2,9 @@
 import asyncio
 import json
 import os
+import socket
 import threading
+import time
 from contextlib import asynccontextmanager
 
 import redis.asyncio as redis
@@ -19,6 +21,8 @@ REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 QUEUE_IN = "job:encoder_in"
 QUEUE_OUT = "job:retriever_in"
+# Jobs being worked on stay here until done, so a crash doesn't lose them
+PROCESSING = f"{QUEUE_IN}:processing:{os.getenv('WORKER_ID') or socket.gethostname()}"
 BLOCK_SECONDS = 5
 RESULT_TTL = 300
 
@@ -42,9 +46,17 @@ def encode(text: str) -> list[float]:
     return get_model().encode(text, convert_to_tensor=False).tolist()
 
 
+def expired(job: dict) -> bool:
+    """True once the gateway has stopped waiting for this job."""
+    return time.time() > job.get("deadline", float("inf"))
+
+
 async def handle_job(client, raw: str) -> None:
     job = json.loads(raw)
     job_id = job["job_id"]
+    if expired(job):
+        print(f"[{job_id}] Dropped: past its deadline")
+        return
     try:
         vector = await asyncio.to_thread(encode, job["query"])
         await client.rpush(QUEUE_OUT, json.dumps({**job, "vector": vector}))
@@ -66,9 +78,17 @@ async def worker_loop() -> None:
         print(f"Could not load the model yet, will retry on the next job: {exc}")
     while True:
         try:
-            item = await client.blpop(QUEUE_IN, timeout=BLOCK_SECONDS)
-            if item:
-                await handle_job(client, item[1])
+            # Put back jobs a previous run of this worker took but didn't finish
+            while await client.lmove(PROCESSING, QUEUE_IN, "RIGHT", "LEFT"):
+                pass
+            while True:
+                raw = await client.blmove(QUEUE_IN, PROCESSING, BLOCK_SECONDS, "LEFT", "RIGHT")
+                if raw:
+                    try:
+                        await handle_job(client, raw)
+                    finally:
+                        # Only a crash leaves the job here; an exception must not loop it
+                        await client.lrem(PROCESSING, 1, raw)
         except Exception as exc:
             print(f"Encoder worker error: {exc}")
             await asyncio.sleep(2)

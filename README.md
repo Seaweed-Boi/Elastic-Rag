@@ -27,6 +27,12 @@ Every arrow between services is a Redis queue. Each LLM worker has its own queue
 refreshes a heartbeat key; the gateway sends each job to the live worker with the fewest
 jobs in flight. If any stage fails, the gateway returns the error straight away.
 
+Jobs survive a worker crash: a worker keeps the job it is on in a "processing" list and
+puts it back in its queue when it restarts. Each job carries a deadline, the gateway's
+timeout, and every stage drops jobs past it, so no work is spent on requests nobody is
+waiting for. If the LLM worker the gateway picked stops sending heartbeats, the
+retriever hands the job to another live worker.
+
 ## 🛠️ Prerequisites
 
 - Docker & Docker Compose

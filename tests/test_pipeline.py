@@ -1,4 +1,6 @@
+import asyncio
 import json
+import time
 
 import fakeredis
 import pytest
@@ -47,7 +49,21 @@ def test_gateway_queues_job_for_the_live_replica(gateway, monkeypatch):
     assert response.json()["retrieved_docs"] == ["doc"]
     job = json.loads(gateway.test_redis.lpop("job:encoder_in"))
     assert (job["query"], job["replica_index"]) == ("hi", 1)
+    assert job["deadline"] > time.time()
     assert gateway.in_flight == {0: 0, 1: 0}
+
+
+def test_gateway_reports_the_replica_that_answered(gateway, monkeypatch):
+    gateway.test_redis.set("llm:alive:0", 1)
+    finish_with(monkeypatch, gateway, {"answer": "yes", "replica_index": 1})
+    response = TestClient(gateway.app).post("/query", json={"query": "hi"})
+    assert response.json()["selected_replica"] == "replica-2"
+
+
+@pytest.mark.parametrize("query", ["   ", "x" * 2001])
+def test_gateway_rejects_blank_and_huge_queries(gateway, query):
+    gateway.test_redis.set("llm:alive:0", 1)
+    assert TestClient(gateway.app).post("/query", json={"query": query}).status_code == 422
 
 
 def test_gateway_reports_stage_errors(gateway, monkeypatch):
@@ -63,23 +79,95 @@ def test_gateway_times_out(gateway):
     assert gateway.in_flight == {0: 0, 1: 0}
 
 
-def test_retriever_routes_to_chosen_worker(load):
-    worker = load("services/retriever_service", "worker")
-    r = fakeredis.FakeRedis(decode_responses=True)
+def make_qdrant(collection):
     qdrant = QdrantClient(":memory:")
     qdrant.create_collection(
-        worker.QDRANT_COLLECTION,
+        collection,
         vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE),
     )
-    qdrant.upsert(worker.QDRANT_COLLECTION, points=[
+    qdrant.upsert(collection, points=[
         models.PointStruct(id=0, vector=[1, 0], payload={"document": "relevant"}),
         models.PointStruct(id=1, vector=[0, 1], payload={"document": "unrelated"}),
     ])
-    job = {"job_id": "a", "query": "q?", "vector": [1, 0], "replica_index": 1}
-    worker.handle_job(r, qdrant, json.dumps(job))
+    return qdrant
+
+
+def test_retriever_routes_to_chosen_worker(load):
+    worker = load("services/retriever_service", "worker")
+    r = fakeredis.FakeRedis(decode_responses=True)
+    r.set("llm:alive:0", 1)
+    r.set("llm:alive:1", 1)
+    deadline = time.time() + 60
+    job = {"job_id": "a", "query": "q?", "vector": [1, 0], "replica_index": 1, "deadline": deadline}
+    worker.handle_job(r, make_qdrant(worker.QDRANT_COLLECTION), json.dumps(job))
     out = json.loads(r.lpop("job:llm_in:1"))
     assert out["retrieved_docs"] == ["relevant"]
     assert "relevant" in out["prompt"] and out["prompt"].endswith("q?")
+    assert (out["replica_index"], out["deadline"]) == (1, deadline)
+
+
+def test_retriever_reroutes_when_chosen_worker_is_down(load):
+    worker = load("services/retriever_service", "worker")
+    r = fakeredis.FakeRedis(decode_responses=True)
+    r.set("llm:alive:0", 1)
+    job = {"job_id": "a", "query": "q?", "vector": [1, 0], "replica_index": 1}
+    worker.handle_job(r, make_qdrant(worker.QDRANT_COLLECTION), json.dumps(job))
+    assert r.llen("job:llm_in:1") == 0
+    assert json.loads(r.lpop("job:llm_in:0"))["replica_index"] == 0
+
+
+def test_retriever_fails_fast_without_workers(load):
+    worker = load("services/retriever_service", "worker")
+    r = fakeredis.FakeRedis(decode_responses=True)
+    job = {"job_id": "a", "query": "q?", "vector": [1, 0], "replica_index": 0}
+    worker.handle_job(r, make_qdrant(worker.QDRANT_COLLECTION), json.dumps(job))
+    assert "No LLM workers" in json.loads(r.get("job:completion:a"))["error"]
+
+
+def test_every_stage_drops_expired_jobs(load, monkeypatch):
+    stale = {"job_id": "a", "query": "q", "vector": [1, 0], "prompt": "p", "replica_index": 0,
+             "deadline": time.time() - 1}
+
+    retriever = load("services/retriever_service", "worker")
+    r = fakeredis.FakeRedis(decode_responses=True)
+    r.set("llm:alive:0", 1)
+    retriever.handle_job(r, make_qdrant(retriever.QDRANT_COLLECTION), json.dumps(stale))
+    assert r.llen("job:llm_in:0") == 0 and r.get("job:completion:a") is None
+
+    llm = load("services/llm_generator", "worker")
+    calls = []
+    monkeypatch.setattr(llm, "generate", lambda *args: calls.append(args))
+    llm.handle_job(r, json.dumps(stale))
+    assert calls == [] and r.get("job:completion:a") is None
+
+    encoder = load("services/encoder_service", "app")
+    monkeypatch.setattr(encoder, "encode", lambda text: calls.append(text))
+    client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    asyncio.run(encoder.handle_job(client, json.dumps(stale)))
+    assert calls == []
+
+
+def test_encoder_passes_job_on_with_its_vector(load, monkeypatch):
+    encoder = load("services/encoder_service", "app")
+    monkeypatch.setattr(encoder, "encode", lambda text: [0.5, 0.5])
+    client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    job = {"job_id": "a", "query": "q", "replica_index": 0, "deadline": time.time() + 60}
+
+    async def run():
+        await encoder.handle_job(client, json.dumps(job))
+        return json.loads(await client.lpop("job:retriever_in"))
+
+    assert asyncio.run(run()) == {**job, "vector": [0.5, 0.5]}
+
+
+def test_workers_put_back_unfinished_jobs_after_a_crash(load):
+    worker = load("services/llm_generator", "worker")
+    r = fakeredis.FakeRedis(decode_responses=True)
+    r.rpush(worker.QUEUE_IN, "newer")
+    r.rpush(worker.PROCESSING, "interrupted")
+    worker.recover(r)
+    assert r.llen(worker.PROCESSING) == 0
+    assert r.lrange(worker.QUEUE_IN, 0, -1) == ["interrupted", "newer"]
 
 
 def test_retriever_reports_missing_collection(load):
@@ -94,13 +182,14 @@ def test_llm_worker_reports_failures_as_errors(load, monkeypatch):
     worker = load("services/llm_generator", "worker")
     r = fakeredis.FakeRedis(decode_responses=True)
 
-    def fail(prompt, job_id):
+    def fail(prompt, job_id, deadline):
         raise RuntimeError("LLM returned HTTP 500")
 
     monkeypatch.setattr(worker, "generate", fail)
     worker.handle_job(r, json.dumps({"job_id": "a", "prompt": "p"}))
     result = json.loads(r.get("job:completion:a"))
     assert "HTTP 500" in result["error"] and "answer" not in result
+    assert result["replica_index"] == worker.REPLICA_INDEX
 
 
 class Reply:
@@ -138,6 +227,22 @@ def test_llm_client_does_not_retry_bad_requests(load, monkeypatch):
     with pytest.raises(client.LLMError, match="401"):
         client.generate("p")
     assert len(calls) == 1
+
+
+def test_llm_client_stays_within_the_deadline(load, monkeypatch):
+    client = load("services/llm_generator", "llm_client")
+    timeouts = []
+
+    def post(url, json, headers, timeout):
+        timeouts.append(timeout)
+        return Reply(200, {"answer": "ok"})
+
+    monkeypatch.setattr(client.requests, "post", post)
+    assert client.generate("p", deadline=time.time() + 3) == "ok"
+    assert 0 < timeouts[0] <= 3
+    with pytest.raises(client.LLMError, match="deadline"):
+        client.generate("p", deadline=time.time() - 1)
+    assert len(timeouts) == 1
 
 
 def test_mock_llm_only_matches_the_question(load, monkeypatch):

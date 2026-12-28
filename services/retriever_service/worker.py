@@ -1,6 +1,7 @@
 """Retriever: finds relevant chunks in Qdrant and builds the LLM prompt."""
 import json
 import os
+import socket
 import time
 from pathlib import Path
 
@@ -19,10 +20,18 @@ K_HITS = int(os.getenv("K_HITS", "3"))
 SCORE_THRESHOLD = float(os.getenv("SCORE_THRESHOLD", "0.3"))
 
 QUEUE_IN = "job:retriever_in"
+# Jobs being worked on stay here until done, so a crash doesn't lose them
+PROCESSING = f"{QUEUE_IN}:processing:{os.getenv('WORKER_ID') or socket.gethostname()}"
 LLM_QUEUE_PREFIX = "job:llm_in"
+ALIVE_PREFIX = "llm:alive"
 BLOCK_SECONDS = 5
 RESULT_TTL = 300
 HEARTBEAT_FILE = Path("/tmp/heartbeat")  # checked by the Compose health check
+
+
+def expired(job: dict) -> bool:
+    """True once the gateway has stopped waiting for this job."""
+    return time.time() > job.get("deadline", float("inf"))
 
 
 def retrieve(qdrant: QdrantClient, vector: list[float]) -> list[str]:
@@ -49,23 +58,46 @@ def build_prompt(query: str, documents: list[str]) -> str:
     )
 
 
+def pick_live_replica(r: redis.Redis, chosen: int) -> int:
+    """Keep the gateway's choice unless that worker has stopped sending heartbeats."""
+    if r.exists(f"{ALIVE_PREFIX}:{chosen}"):
+        return chosen
+    alive = sorted(int(key.rsplit(":", 1)[1]) for key in r.scan_iter(f"{ALIVE_PREFIX}:*"))
+    if not alive:
+        raise RuntimeError("No LLM workers are available")
+    print(f"LLM worker {chosen} is down, rerouting to {alive[0]}")
+    return alive[0]
+
+
 def handle_job(r: redis.Redis, qdrant: QdrantClient, raw: str) -> None:
     job = json.loads(raw)
     job_id = job["job_id"]
+    if expired(job):
+        print(f"[{job_id}] Dropped: past its deadline")
+        return
     try:
         documents = retrieve(qdrant, job["vector"])
         print(f"[{job_id}] Found {len(documents)} chunks")
+        replica = pick_live_replica(r, job["replica_index"])
         output = {
             "job_id": job_id,
             "prompt": build_prompt(job["query"], documents),
             "retrieved_docs": documents,
+            "replica_index": replica,
+            "deadline": job.get("deadline"),
         }
-        # Each LLM worker has its own queue, so the gateway's choice is honoured
-        r.rpush(f"{LLM_QUEUE_PREFIX}:{job['replica_index']}", json.dumps(output))
+        # Each LLM worker has its own queue
+        r.rpush(f"{LLM_QUEUE_PREFIX}:{replica}", json.dumps(output))
     except Exception as exc:
         print(f"[{job_id}] Retrieval failed: {exc}")
         error = json.dumps({"job_id": job_id, "error": f"Retrieval failed: {exc}"})
         r.set(f"job:completion:{job_id}", error, ex=RESULT_TTL)
+
+
+def recover(r: redis.Redis) -> None:
+    """Put back jobs a previous run of this worker took but didn't finish."""
+    while r.lmove(PROCESSING, QUEUE_IN, "RIGHT", "LEFT"):
+        pass
 
 
 def main() -> None:
@@ -77,10 +109,16 @@ def main() -> None:
     print(f"Retriever listening on {QUEUE_IN}")
     while True:
         try:
-            item = r.blpop(QUEUE_IN, timeout=BLOCK_SECONDS)
-            HEARTBEAT_FILE.touch()
-            if item:
-                handle_job(r, qdrant, item[1])
+            recover(r)
+            while True:
+                raw = r.blmove(QUEUE_IN, PROCESSING, BLOCK_SECONDS, "LEFT", "RIGHT")
+                HEARTBEAT_FILE.touch()
+                if raw:
+                    try:
+                        handle_job(r, qdrant, raw)
+                    finally:
+                        # Only a crash leaves the job here; an exception must not loop it
+                        r.lrem(PROCESSING, 1, raw)
         except Exception as exc:
             print(f"Retriever worker error: {exc}")
             time.sleep(2)

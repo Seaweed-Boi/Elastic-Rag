@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
@@ -21,6 +21,7 @@ REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 LLM_REPLICAS = int(os.getenv("LLM_REPLICAS", "2"))
 QUERY_TIMEOUT = float(os.getenv("QUERY_TIMEOUT", "60"))
+MAX_QUERY_CHARS = int(os.getenv("MAX_QUERY_CHARS", "2000"))
 POLL_INTERVAL = 0.1
 ENCODER_QUEUE = "job:encoder_in"
 
@@ -46,7 +47,8 @@ replica_load = Gauge("api_gateway_replica_load", "Load on each replica", ["repli
 
 
 class QueryInput(BaseModel):
-    query: str = Field(min_length=1)
+    model_config = ConfigDict(str_strip_whitespace=True)
+    query: str = Field(min_length=1, max_length=MAX_QUERY_CHARS)
 
 
 class FinalResponse(BaseModel):
@@ -84,6 +86,8 @@ async def wait_for_result(job_id: str, deadline: float) -> dict | None:
 
 async def run_job(text: str) -> FinalResponse:
     start = time.monotonic()
+    # Wall-clock deadline, so every stage can drop the job once nobody is waiting for it
+    deadline = time.time() + QUERY_TIMEOUT
     alive = await get_live_replicas()
     if not alive:
         raise HTTPException(status_code=503, detail="No LLM workers are available")
@@ -92,7 +96,7 @@ async def run_job(text: str) -> FinalResponse:
     replica = pick_replica(alive)
     track(replica, +1)
     try:
-        job = {"job_id": job_id, "query": text, "replica_index": replica}
+        job = {"job_id": job_id, "query": text, "replica_index": replica, "deadline": deadline}
         await redis_client.rpush(ENCODER_QUEUE, json.dumps(job))
         result = await wait_for_result(job_id, start + QUERY_TIMEOUT)
     finally:
@@ -107,7 +111,8 @@ async def run_job(text: str) -> FinalResponse:
         answer=result["answer"],
         retrieved_docs=result.get("retrieved_docs", []),
         latency_ms=(time.monotonic() - start) * 1000,
-        selected_replica=f"replica-{replica + 1}",
+        # The retriever may have rerouted the job if the chosen worker went down
+        selected_replica=f"replica-{result.get('replica_index', replica) + 1}",
     )
 
 
