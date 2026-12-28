@@ -133,11 +133,15 @@ services:
       retries: 3
       start_period: 20s
 
-  # One-shot job: loads data/corpus.txt into Qdrant, then exits
+  # One-shot job: loads data/corpus.txt into Qdrant if it changed, then exits.
+  # Retried if it fails (e.g. the encoder couldn't download its model yet).
   ingest:
     build: ./services/retriever_service
     command: ["python", "/utils/ingestion.py"]
-    environment: *retriever_env
+    restart: on-failure:5
+    environment:
+      <<: *retriever_env
+      INGEST_FORCE: ${INGEST_FORCE:-}
     volumes:
       - ./data:/data:ro
       - ./utils:/utils:ro

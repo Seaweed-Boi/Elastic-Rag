@@ -112,6 +112,7 @@ class EncodeRequest(BaseModel):
 class VectorResponse(BaseModel):
     vector: list[float]
     dim: int
+    model: str  # lets ingestion tell when the embedding model has changed
 
 
 @app.post("/encode", response_model=VectorResponse)
@@ -122,4 +123,4 @@ async def encode_query(request: EncodeRequest):
         vector = await asyncio.to_thread(encode, request.text)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Encoding failed: {exc}") from exc
-    return VectorResponse(vector=vector, dim=len(vector))
+    return VectorResponse(vector=vector, dim=len(vector), model=MODEL_NAME)

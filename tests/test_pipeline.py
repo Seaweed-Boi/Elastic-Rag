@@ -124,6 +124,21 @@ def test_retriever_fails_fast_without_workers(load):
     assert "No LLM workers" in json.loads(r.get("job:completion:a"))["error"]
 
 
+def test_retriever_finds_collection_through_alias(load):
+    worker = load("services/retriever_service", "worker")
+    r = fakeredis.FakeRedis(decode_responses=True)
+    r.set("llm:alive:0", 1)
+    qdrant = make_qdrant("rag_v1")
+    qdrant.update_collection_aliases(change_aliases_operations=[
+        models.CreateAliasOperation(
+            create_alias=models.CreateAlias(collection_name="rag_v1", alias_name=worker.QDRANT_COLLECTION)
+        )
+    ])
+    job = {"job_id": "a", "query": "q?", "vector": [1, 0], "replica_index": 0}
+    worker.handle_job(r, qdrant, json.dumps(job))
+    assert json.loads(r.lpop("job:llm_in:0"))["retrieved_docs"] == ["relevant"]
+
+
 def test_every_stage_drops_expired_jobs(load, monkeypatch):
     stale = {"job_id": "a", "query": "q", "vector": [1, 0], "prompt": "p", "replica_index": 0,
              "deadline": time.time() - 1}
@@ -259,3 +274,76 @@ def test_chunking_splits_paragraphs_and_long_text(load):
     chunks = ingestion.chunk_text("word " * 100, max_chars=50)
     assert all(len(c) <= 50 for c in chunks)
     assert " ".join(chunks).split() == ["word"] * 100
+
+
+def fake_encoder(model="m"):
+    def encode(text):
+        return [float(len(text)), 1.0], model
+    return encode
+
+
+def served(qdrant, name):
+    points = qdrant.scroll(name, with_payload=True)[0]
+    return sorted(p.payload["document"] for p in points)
+
+
+def test_ingestion_switches_alias_and_skips_unchanged_corpus(load):
+    ingestion = load("utils", "ingestion")
+    qdrant = QdrantClient(":memory:")
+    alias = ingestion.COLLECTION
+
+    assert ingestion.ingest(qdrant, ["a", "bb"], fake_encoder())
+    first = ingestion.alias_target(qdrant)
+    assert served(qdrant, alias) == ["a", "bb"]
+
+    assert not ingestion.ingest(qdrant, ["a", "bb"], fake_encoder())  # unchanged
+    assert ingestion.alias_target(qdrant) == first
+
+    assert ingestion.ingest(qdrant, ["a", "bb"], fake_encoder("other-model"))  # new model
+    assert ingestion.ingest(qdrant, ["ccc"], fake_encoder("other-model"))  # new corpus
+    assert served(qdrant, alias) == ["ccc"]
+    names = {c.name for c in qdrant.get_collections().collections}
+    assert names == {ingestion.alias_target(qdrant)}  # old versions are cleaned up
+
+
+def test_forced_ingestion_never_removes_the_served_collection(load, monkeypatch):
+    ingestion = load("utils", "ingestion")
+    qdrant = QdrantClient(":memory:")
+    ingestion.ingest(qdrant, ["a"], fake_encoder())
+    first = ingestion.alias_target(qdrant)
+    deleted = []
+    real_delete = qdrant.delete_collection
+    monkeypatch.setattr(qdrant, "delete_collection", lambda name: deleted.append(name) or real_delete(name))
+
+    assert ingestion.ingest(qdrant, ["a"], fake_encoder(), force=True)
+    forced = ingestion.alias_target(qdrant)
+    assert forced != first and deleted == [first]  # old one removed only after the switch
+    assert served(qdrant, ingestion.COLLECTION) == ["a"]
+    assert not ingestion.ingest(qdrant, ["a"], fake_encoder())  # forced copy counts as current
+    assert ingestion.ingest(qdrant, ["a"], fake_encoder(), force=True)
+
+
+def test_ingestion_replaces_a_collection_from_the_old_layout(load):
+    ingestion = load("utils", "ingestion")
+    qdrant = QdrantClient(":memory:")
+    qdrant.create_collection(
+        ingestion.COLLECTION,
+        vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE),
+    )
+    assert ingestion.ingest(qdrant, ["new"], fake_encoder())
+    assert served(qdrant, ingestion.COLLECTION) == ["new"]
+
+
+def test_ingestion_failure_keeps_serving_old_data(load):
+    ingestion = load("utils", "ingestion")
+    qdrant = QdrantClient(":memory:")
+    ingestion.ingest(qdrant, ["old"], fake_encoder())
+
+    def broken(text):
+        if text == "second":
+            raise RuntimeError("encoder down")
+        return [1.0, 0.0], "m"
+
+    with pytest.raises(RuntimeError):
+        ingestion.ingest(qdrant, ["first", "second"], broken)
+    assert served(qdrant, ingestion.COLLECTION) == ["old"]

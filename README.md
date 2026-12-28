@@ -61,7 +61,7 @@ This will start:
 - **LLM Generator** (2 replicas) - Answer generation
 - **Mock LLM** (port 8888) - Simulated LLM
 - **Prometheus** (port 9090) - Metrics collection
-- **Ingest** - One-shot job that loads `data/corpus.txt`, then exits
+- **Ingest** - One-shot job that loads `data/corpus.txt` if it changed, then exits
 
 The first start is slow: the encoder downloads PyTorch and the embedding model.
 
@@ -82,6 +82,10 @@ The repo includes a small sample corpus. Replace `data/corpus.txt` with your own
 ```bash
 docker compose run --rm ingest
 ```
+Ingestion loads the documents into a new collection and then switches the
+`rag_collection` alias to it in one step, so queries keep working during a reload. If
+neither the corpus nor the embedding model changed, it does nothing; to reload anyway,
+run `INGEST_FORCE=1 docker compose run --rm ingest`.
 
 ### 5. Use a Real LLM
 By default, a mock LLM returns canned answers. To get real ones, copy `.env.example` to
@@ -197,6 +201,7 @@ Set these in `.env` (see `.env.example`):
 | `LLM_API_KEY` | empty | API key |
 | `LLM_MODEL` | empty | Model name |
 | `SCORE_THRESHOLD` | `0.3` | Minimum similarity for a chunk to be used |
+| `INGEST_FORCE` | empty | Set to `1` to reload the corpus even if it hasn't changed |
 
 ### Scaling Workers
 
@@ -260,8 +265,9 @@ docker compose exec redis redis-cli ping
 # Reload the corpus
 docker compose run --rm ingest
 
-# Verify Qdrant has vectors
-curl http://localhost:6333/collections/rag_collection
+# Check which collection the rag_collection alias points to, and that it has vectors
+curl http://localhost:6333/aliases
+curl http://localhost:6333/collections/<collection name from above>
 ```
 
 ### Prometheus Not Scraping

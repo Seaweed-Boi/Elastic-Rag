@@ -35,16 +35,27 @@ def expired(job: dict) -> bool:
 
 
 def retrieve(qdrant: QdrantClient, vector: list[float]) -> list[str]:
-    if not qdrant.collection_exists(QDRANT_COLLECTION):
-        raise RuntimeError(f"Collection '{QDRANT_COLLECTION}' doesn't exist. Run the ingestion first.")
-    hits = qdrant.query_points(
-        collection_name=QDRANT_COLLECTION,
-        query=vector,
-        limit=K_HITS,
-        with_payload=True,
-        score_threshold=SCORE_THRESHOLD,
-    ).points
+    try:
+        hits = qdrant.query_points(
+            collection_name=QDRANT_COLLECTION,
+            query=vector,
+            limit=K_HITS,
+            with_payload=True,
+            score_threshold=SCORE_THRESHOLD,
+        ).points
+    except Exception:
+        # Checked only on failure, so a normal query costs one round trip
+        if not qdrant.collection_exists(QDRANT_COLLECTION) and not _is_alias(qdrant):
+            raise RuntimeError(
+                f"Collection '{QDRANT_COLLECTION}' doesn't exist. Run the ingestion first."
+            ) from None
+        raise
     return [hit.payload["document"] for hit in hits]
+
+
+def _is_alias(qdrant: QdrantClient) -> bool:
+    aliases = qdrant.get_aliases().aliases
+    return any(alias.alias_name == QDRANT_COLLECTION for alias in aliases)
 
 
 def build_prompt(query: str, documents: list[str]) -> str:
