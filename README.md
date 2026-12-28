@@ -59,6 +59,10 @@ This will start:
 
 The first start is slow: the encoder downloads PyTorch and the embedding model.
 
+All ports are published on `127.0.0.1` only, because none of the services has
+authentication. To reach one from another machine, remove the `127.0.0.1:` prefix
+from its `ports` entry in `docker-compose.yml`, knowing that anyone who can reach it can use it.
+
 ### 3. Verify Services
 ```bash
 docker compose ps
