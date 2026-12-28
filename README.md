@@ -88,7 +88,8 @@ neither the corpus nor the embedding model changed, it does nothing; to reload a
 run `INGEST_FORCE=1 docker compose run --rm ingest`.
 
 ### 5. Use a Real LLM
-By default, a mock LLM returns canned answers. To get real ones, copy `.env.example` to
+By default, a mock LLM answers by quoting the most relevant retrieved passage (or a
+canned answer if nothing relevant was found), so you can see retrieval working. To get real answers, copy `.env.example` to
 `.env`, set `LLM_API_BASE`, `LLM_API_KEY` and `LLM_MODEL` for any OpenAI-compatible API, and
 run `docker compose up -d` again. Retrieved text and questions are then sent to that API.
 

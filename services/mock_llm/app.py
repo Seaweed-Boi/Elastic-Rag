@@ -1,6 +1,8 @@
 """
 Quick mock LLM service for local testing.
-Simulates real LLM response with deterministic answers.
+
+Answers from the top retrieved passage in the prompt, so you can see retrieval working
+without a real LLM. With no passages, it falls back to canned answers by keyword.
 """
 import re
 from fastapi import FastAPI
@@ -34,7 +36,26 @@ MOCK_RESPONSES = {
     "default": "That's an interesting question. Based on the context provided and my knowledge, I can offer the following insights: The topic you're asking about involves several key concepts related to modern software architecture and distributed systems. I'd recommend exploring the specific components and their interactions to gain a deeper understanding."
 }
 
-# Health endpoints are now in health.py router
+NO_DOCUMENTS = "(no relevant documents found)"
+
+
+def top_passage(prompt: str) -> str | None:
+    """The first passage of the CONTEXT section the retriever builds, if there is one."""
+    if "CONTEXT:\n" not in prompt or "\n\nUSER QUESTION:" not in prompt:
+        return None
+    context = prompt.split("CONTEXT:\n", 1)[1].rsplit("\n\nUSER QUESTION:", 1)[0]
+    passage = context.split("\n---\n", 1)[0].strip()
+    return passage if passage and passage != NO_DOCUMENTS else None
+
+
+def canned_answer(text: str) -> str:
+    # Only look at the question, so words in the instructions or context don't match
+    question = text.rsplit("USER QUESTION:", 1)[-1].lower()
+    for keyword, response in MOCK_RESPONSES.items():
+        if re.search(rf"\b{re.escape(keyword)}s?\b", question):
+            return response
+    return MOCK_RESPONSES["default"]
+
 
 @app.post("/generate", response_model=GenerateResponse)
 def generate_response(request: GenerateRequest):
@@ -47,16 +68,9 @@ def generate_response(request: GenerateRequest):
     # Support both 'prompt' and 'query' fields
     text = request.prompt or request.query or ""
     
-    # Find best matching response based on keywords
-    # Only look at the question, so words in the instructions or context don't match
-    text_lower = text.rsplit("USER QUESTION:", 1)[-1].lower()
-    answer = MOCK_RESPONSES["default"]
-    
-    for keyword, response in MOCK_RESPONSES.items():
-        if re.search(rf"\b{re.escape(keyword)}s?\b", text_lower):
-            answer = response
-            break
-    
+    passage = top_passage(text)
+    answer = f"(mock) From the documents: {passage}" if passage else canned_answer(text)
+
     # Simulate some processing time (50-200ms to be realistic)
     time.sleep(0.05 + (len(answer) % 100) * 0.001)
     

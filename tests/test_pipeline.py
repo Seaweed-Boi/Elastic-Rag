@@ -260,12 +260,25 @@ def test_llm_client_stays_within_the_deadline(load, monkeypatch):
     assert len(timeouts) == 1
 
 
-def test_mock_llm_only_matches_the_question(load, monkeypatch):
+def mock_answer(load, monkeypatch, prompt):
     mock = load("services/mock_llm", "app")
     monkeypatch.setattr(mock.time, "sleep", lambda _: None)
-    prompt = "CONTEXT:\nabout RAG and recursion\n\nUSER QUESTION: What is Kubernetes?"
-    answer = TestClient(mock.app).post("/generate", json={"prompt": prompt, "job_id": "a"})
-    assert answer.json()["answer"] == mock.MOCK_RESPONSES["kubernetes"]
+    response = TestClient(mock.app).post("/generate", json={"prompt": prompt, "job_id": "a"})
+    return mock, response.json()["answer"]
+
+
+def test_mock_llm_answers_from_the_top_retrieved_passage(load, monkeypatch):
+    retriever = load("services/retriever_service", "worker")
+    prompt = retriever.build_prompt("What is caching?", ["Caching is fast.", "Other text."])
+    _, answer = mock_answer(load, monkeypatch, prompt)
+    assert answer == "(mock) From the documents: Caching is fast."
+
+
+def test_mock_llm_without_passages_matches_only_the_question(load, monkeypatch):
+    retriever = load("services/retriever_service", "worker")
+    prompt = retriever.build_prompt("What is Kubernetes?", [])
+    mock, answer = mock_answer(load, monkeypatch, prompt)
+    assert answer == mock.MOCK_RESPONSES["kubernetes"]
 
 
 def test_chunking_splits_paragraphs_and_long_text(load):
