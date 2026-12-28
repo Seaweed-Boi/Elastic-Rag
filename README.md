@@ -218,6 +218,7 @@ llm_generator_3:
 
 ```
 Elastic-Rag/
+├── .github/workflows/ci.yml     # Unit tests and a full-stack smoke test
 ├── docker-compose.yml           # Main orchestration
 ├── data/
 │   └── corpus.txt              # RAG knowledge base
