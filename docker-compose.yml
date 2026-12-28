@@ -143,8 +143,8 @@ services:
       <<: *retriever_env
       INGEST_FORCE: ${INGEST_FORCE:-}
     volumes:
-      - ./data:/data:ro
-      - ./utils:/utils:ro
+      - ./data:/data:ro,z  # z: lets SELinux hosts (Fedora, RHEL) read the files
+      - ./utils:/utils:ro,z
     depends_on:
       encoder_service:
         condition: service_healthy
@@ -154,7 +154,7 @@ services:
   prometheus:
     image: prom/prometheus:v3.17.0
     volumes:
-      - ./rag-optimizer/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./rag-optimizer/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,z
     ports:
       - "127.0.0.1:9090:9090"
     depends_on:
