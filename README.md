@@ -198,6 +198,15 @@ rag_queue_length
 rate(rag_encoder_batch_size_sum[30s]) / rate(rag_encoder_batch_size_count[30s])
 ```
 
+### Load Testing from the Command Line
+```bash
+pip install httpx
+python utils/load_tester.py --concurrency 200 --duration 30 --processes 4
+```
+It keeps that many clients sending queries for the given time, then reports throughput
+and p50/p95/p99 latency. One process tops out at a few hundred requests per second, so
+add processes until the throughput stops rising, or you are measuring the load tester.
+
 ### Load Testing with Locust
 
 **1. Start Locust:**
@@ -313,15 +322,25 @@ curl http://localhost:9090/api/v1/targets | jq
 
 ## 📈 Performance Benchmarks
 
-| Metric | Value |
-|--------|-------|
-| Throughput | 4-5 req/s |
-| Avg Latency | 260-280ms |
-| P95 Latency | 270-300ms |
-| P99 Latency | 500-550ms |
-| Success Rate | 100% |
+With the mock LLM, which takes about 120 ms per answer, and 2 LLM workers:
 
-*Load test: 10 concurrent users, 60s duration, mock LLM. Measured on an earlier version.*
+| Setup | Clients | Throughput | p50 latency | p99 latency |
+|---|---|---|---|---|
+| Before concurrency and batching | 1 | 4.8 req/s | 210 ms | 215 ms |
+| | 50 | 17 req/s | 2.9 s | 3.0 s |
+| Defaults (`LLM_CONCURRENCY=4`) | 1 | 7.1 req/s | 144 ms | 156 ms |
+| | 50 | 69 req/s | 716 ms | 805 ms |
+| `LLM_CONCURRENCY=16` | 50 | 275 req/s | 180 ms | 234 ms |
+| | 200 | 275 req/s | 715 ms | 769 ms |
+| | 500 | 278 req/s | 1.5 s | 7.7 s |
+
+No request failed in any of these runs. Past saturation, extra clients wait in the queues
+instead of failing. At 275 req/s the LLM stage is the limit: the encoder (batches of
+about 7 queries, 23 ms each) and the retriever (5 ms per job) have room to spare.
+
+*Measured with `utils/load_tester.py` (4 processes from 200 clients up), 20 s per run, on
+one 16-core machine running the stack in rootless Podman. Treat the numbers as relative:
+your hardware and LLM will differ.*
 
 ## 🤝 Contributing
 
