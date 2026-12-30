@@ -7,7 +7,7 @@ A high-performance **Retrieval-Augmented Generation (RAG)** system with microser
 - **Microservices Architecture**: Modular design with independent services (API Gateway, Encoder, Retriever, LLM Generator)
 - **Vector Search**: Qdrant-powered semantic search for document retrieval
 - **Message Queue**: Redis-based asynchronous job processing
-- **Load Balancing**: Round-robin distribution across multiple LLM worker replicas
+- **Load Balancing**: Least-connections distribution across live LLM worker replicas
 - **Monitoring**: Real-time metrics collection with Prometheus
 - **Load Testing**: Locust integration for performance testing
 - **Containerized**: Full Docker Compose orchestration
@@ -15,29 +15,23 @@ A high-performance **Retrieval-Augmented Generation (RAG)** system with microser
 ## 📋 Architecture
 
 ```
-┌─────────────┐
-│   Client    │
-└──────┬──────┘
-       │
-       ▼
-┌─────────────────┐     ┌─────────────┐
-│  API Gateway    │────▶│   Redis     │
-│  (Port 8000)    │     │  (Queue)    │
-└─────────────────┘     └──────┬──────┘
-                               │
-        ┌──────────────────────┼──────────────────────┐
-        ▼                      ▼                      ▼
-┌──────────────┐      ┌──────────────┐      ┌──────────────┐
-│   Encoder    │      │  Retriever   │      │ LLM Worker 1 │
-│   Service    │      │   Service    │      │ LLM Worker 2 │
-└──────────────┘      └──────┬───────┘      └──────┬───────┘
-                             │                      │
-                             ▼                      ▼
-                      ┌──────────────┐      ┌──────────────┐
-                      │   Qdrant     │      │  Mock LLM    │
-                      │  (Vectors)   │      │  Service     │
-                      └──────────────┘      └──────────────┘
+Client
+  │  POST /query
+  ▼
+API Gateway ──▶ Encoder ──▶ Retriever ──▶ LLM worker 1 or 2 ──▶ Mock LLM or a real LLM API
+  ▲             (vector)    (Qdrant)      (picked by gateway)
+  └──────────────────── answer, via Redis ────────┘
 ```
+
+Every arrow between services is a Redis queue. Each LLM worker has its own queue and
+refreshes a heartbeat key; the gateway sends each job to the live worker with the fewest
+jobs in flight. If any stage fails, the gateway returns the error straight away.
+
+Jobs survive a worker crash: a worker keeps the job it is on in a "processing" list and
+puts it back in its queue when it restarts. Each job carries a deadline, the gateway's
+timeout, and every stage drops jobs past it, so no work is spent on requests nobody is
+waiting for. If the LLM worker the gateway picked stops sending heartbeats, the
+retriever hands the job to another live worker.
 
 ## 🛠️ Prerequisites
 
@@ -49,13 +43,13 @@ A high-performance **Retrieval-Augmented Generation (RAG)** system with microser
 
 ### 1. Clone the Repository
 ```bash
-git clone https://github.com/Seaweed-Boi/Cache-Me-If-You-Can.git
-cd Cache-Me-If-You-Can
+git clone https://github.com/Seaweed-Boi/Elastic-Rag.git
+cd Elastic-Rag
 ```
 
 ### 2. Start Services
 ```bash
-docker-compose up -d
+docker compose up -d --build
 ```
 
 This will start:
@@ -67,20 +61,37 @@ This will start:
 - **LLM Generator** (2 replicas) - Answer generation
 - **Mock LLM** (port 8888) - Simulated LLM
 - **Prometheus** (port 9090) - Metrics collection
+- **Ingest** - One-shot job that loads `data/corpus.txt` if it changed, then exits
+
+The first start is slow: the encoder downloads PyTorch and the embedding model.
+
+All ports are published on `127.0.0.1` only, because none of the services has
+authentication. To reach one from another machine, remove the `127.0.0.1:` prefix
+from its `ports` entry in `docker-compose.yml`, knowing that anyone who can reach it can use it.
 
 ### 3. Verify Services
 ```bash
-docker-compose ps
+docker compose ps
 ```
 
-All services should show status `Up`.
+All services should show status `Up` and `healthy`. `ingest` should have exited with code 0 (`docker compose ps -a`).
 
-### 4. Initialize Vector Database
+### 4. Use Your Own Documents
+The repo includes a small sample corpus. Replace `data/corpus.txt` with your own text
+(paragraphs separated by blank lines), then reload it:
 ```bash
-python utils/ingestion.py
+docker compose run --rm ingest
 ```
+Ingestion loads the documents into a new collection and then switches the
+`rag_collection` alias to it in one step, so queries keep working during a reload. If
+neither the corpus nor the embedding model changed, it does nothing; to reload anyway,
+run `INGEST_FORCE=1 docker compose run --rm ingest`.
 
-This ingests documents from `data/corpus.txt` into Qdrant.
+### 5. Use a Real LLM
+By default, a mock LLM answers by quoting the most relevant retrieved passage (or a
+canned answer if nothing relevant was found), so you can see retrieval working. To get real answers, copy `.env.example` to
+`.env`, set `LLM_API_BASE`, `LLM_API_KEY` and `LLM_MODEL` for any OpenAI-compatible API, and
+run `docker compose up -d` again. Retrieved text and questions are then sent to that API.
 
 ## 🎯 Usage
 
@@ -90,7 +101,7 @@ This ingests documents from `data/corpus.txt` into Qdrant.
 ```bash
 curl -X POST http://localhost:8000/query \
   -H "Content-Type: application/json" \
-  -d '{"question": "What is microservices?"}'
+  -d '{"query": "What are microservices?"}'
 ```
 
 **Using Python:**
@@ -99,7 +110,7 @@ import requests
 
 response = requests.post(
     "http://localhost:8000/query",
-    json={"question": "What is caching?"}
+    json={"query": "What is caching?"}
 )
 
 print(response.json())
@@ -109,14 +120,27 @@ print(response.json())
 ```json
 {
   "job_id": "550e8400-e29b-41d4-a716-446655440000",
-  "status": "completed",
-  "answer": "Caching is a technique used to store frequently accessed data...",
-  "retrieved_docs": ["doc1.txt", "doc2.txt"],
-  "latency_ms": 267
+  "answer": "Caching stores frequently accessed data...",
+  "retrieved_docs": ["Caching stores frequently used data in fast storage..."],
+  "latency_ms": 267.4,
+  "selected_replica": "replica-1"
 }
 ```
 
+**Errors:** `502` a pipeline stage failed (see `detail`), `503` Redis or all LLM workers are down, `504` timed out.
+
+### Chat UI
+```bash
+docker compose --profile ui up -d   # http://localhost:8501
+```
+
 ## 📊 Monitoring & Testing
+
+### Unit Tests
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
 
 ### Prometheus Metrics
 
@@ -149,30 +173,19 @@ rate(api_gateway_query_latency_seconds_sum[30s]) / rate(api_gateway_query_latenc
 
 ### Load Testing with Locust
 
-**1. Set up Python environment:**
+**1. Start Locust:**
 ```bash
-python -m venv myenv
-source myenv/bin/activate  # On Windows: myenv\Scripts\activate
-pip install locust
+docker compose --profile loadtest up -d
 ```
 
-**2. Start Locust:**
-```bash
-cd rag-optimizer/locust
-locust -f locustfile.py --host=http://localhost:8000 --web-port 8090
-```
+**2. Open the Locust UI:** http://localhost:8089
 
-**3. Open Locust UI:**
-```bash
-open http://localhost:8090
-```
-
-**4. Configure Test:**
+**3. Configure Test:**
 - Number of users: `20`
 - Spawn rate: `5` users/second
 - Click "Start swarming"
 
-**5. Monitor in Real-Time:**
+**4. Monitor in Real-Time:**
 - Watch metrics in Locust dashboard
 - Query Prometheus for system metrics
 - Observe performance under load
@@ -181,40 +194,32 @@ open http://localhost:8090
 
 ### Environment Variables
 
-Create `.env` file in project root (optional):
-```bash
-# Redis
-REDIS_HOST=redis
-REDIS_PORT=6379
+Set these in `.env` (see `.env.example`):
 
-# Qdrant
-QDRANT_HOST=qdrant
-QDRANT_PORT=6333
-
-# LLM Service
-LLM_SERVICE_URL=http://mock_llm:8888
-```
+| Variable | Default | Purpose |
+|---|---|---|
+| `LLM_API_BASE` | empty (mock) | Base URL of an OpenAI-compatible API |
+| `LLM_API_KEY` | empty | API key |
+| `LLM_MODEL` | empty | Model name |
+| `SCORE_THRESHOLD` | `0.3` | Minimum similarity for a chunk to be used |
+| `INGEST_FORCE` | empty | Set to `1` to reload the corpus even if it hasn't changed |
 
 ### Scaling Workers
 
-Edit `docker-compose.yml` to add more LLM workers:
+In `docker-compose.yml`, add another worker and raise `LLM_REPLICAS` on `api_gateway`:
 ```yaml
 llm_generator_3:
-  build: ./services/llm_generator
+  <<: *llm_generator
   environment:
-    - REPLICA_ID=replica-3
-  # ... rest of config
-```
-
-Update `LLM_REPLICAS` in `services/api_gateway/app.py`:
-```python
-LLM_REPLICAS = ["replica-1", "replica-2", "replica-3"]
+    <<: *llm_env
+    REPLICA_INDEX: 2
 ```
 
 ## 📁 Project Structure
 
 ```
-Cache-Me-If-You-Can/
+Elastic-Rag/
+├── .github/workflows/ci.yml     # Unit tests and a full-stack smoke test
 ├── docker-compose.yml           # Main orchestration
 ├── data/
 │   └── corpus.txt              # RAG knowledge base
@@ -225,10 +230,12 @@ Cache-Me-If-You-Can/
 │   ├── llm_generator/         # Answer generation workers
 │   └── mock_llm/              # Simulated LLM
 ├── rag-optimizer/
+│   ├── streamlit_app/         # Chat UI
 │   ├── locust/
 │   │   └── locustfile.py      # Load test scenarios
 │   └── prometheus/
 │       └── prometheus.yml      # Metrics config
+├── tests/                     # Unit tests
 └── utils/
     ├── ingestion.py           # Data ingestion script
     └── load_tester.py         # Testing utilities
@@ -239,35 +246,36 @@ Cache-Me-If-You-Can/
 ### Services Won't Start
 ```bash
 # Check logs
-docker-compose logs -f [service_name]
+docker compose logs -f [service_name]
 
 # Rebuild containers
-docker-compose down
-docker-compose up -d --build
+docker compose down
+docker compose up -d --build
 ```
 
 ### Redis Connection Issues
 ```bash
 # Check Redis is running
-docker-compose ps redis
+docker compose ps redis
 
 # Test connection
-docker exec -it cache-me-if-you-can-redis-1 redis-cli ping
+docker compose exec redis redis-cli ping
 ```
 
 ### Empty Responses
 ```bash
-# Check if data is ingested
-python utils/ingestion.py
+# Reload the corpus
+docker compose run --rm ingest
 
-# Verify Qdrant has vectors
-curl http://localhost:6333/collections/documents
+# Check which collection the rag_collection alias points to, and that it has vectors
+curl http://localhost:6333/aliases
+curl http://localhost:6333/collections/<collection name from above>
 ```
 
 ### Prometheus Not Scraping
 ```bash
 # Restart Prometheus
-docker-compose restart prometheus
+docker compose restart prometheus
 
 # Check targets
 curl http://localhost:9090/api/v1/targets | jq
@@ -283,7 +291,7 @@ curl http://localhost:9090/api/v1/targets | jq
 | P99 Latency | 500-550ms |
 | Success Rate | 100% |
 
-*Load test: 10 concurrent users, 60s duration*
+*Load test: 10 concurrent users, 60s duration, mock LLM. Measured on an earlier version.*
 
 ## 🤝 Contributing
 
@@ -309,7 +317,7 @@ This project is open source and available under the MIT License.
 
 ## 📞 Contact
 
-**Project Repository:** [Cache-Me-If-You-Can](https://github.com/Seaweed-Boi/Cache-Me-If-You-Can)
+**Project Repository:** [Elastic-Rag](https://github.com/Seaweed-Boi/Elastic-Rag)
 
 ---
 

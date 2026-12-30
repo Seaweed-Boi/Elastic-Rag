@@ -1,0 +1,23 @@
+Recursion is a programming technique where a function calls itself to solve smaller instances of the same problem. Every recursive function needs a base case that stops the recursion and a recursive case that moves towards it.
+
+Microservices split an application into small, independently deployable services that communicate over APIs or message queues. They make it easier to scale and release parts of a system separately, at the cost of more operational complexity.
+
+Retrieval-Augmented Generation (RAG) retrieves documents relevant to a question and gives them to a language model as context. Grounding answers in retrieved text reduces hallucinations and lets the model use information it was not trained on.
+
+Embeddings are vectors of numbers that represent the meaning of text. Texts with similar meanings have vectors that are close together, which lets a vector database find relevant passages even when they share no keywords with the query.
+
+Qdrant is a vector database. It stores embeddings with their payloads and finds the nearest vectors to a query using a similarity measure such as cosine distance.
+
+Caching stores frequently used data in fast storage, such as memory, to reduce latency and load on slower systems. Common eviction policies are least recently used (LRU), least frequently used (LFU) and expiry after a time to live (TTL).
+
+A message queue lets services exchange work asynchronously. Producers add messages and consumers process them at their own pace, which decouples services and absorbs bursts of traffic. This project uses Redis lists as queues.
+
+Load balancing distributes requests across several servers so that none is overloaded. Round robin takes servers in turn, while least connections picks the server with the fewest active requests.
+
+Kubernetes is a platform that automates deploying, scaling and managing containers. It restarts failed containers, rolls out updates gradually and can add or remove replicas based on load.
+
+The CAP theorem says that when a network partition happens, a distributed system must choose between consistency, where every read sees the latest write, and availability, where every request gets a response.
+
+REST APIs expose resources at URLs and use HTTP methods such as GET and POST. GraphQL exposes a single endpoint where clients specify exactly which fields they need, which avoids fetching too much or too little data.
+
+SQL databases store data in tables with a fixed schema and support joins and transactions. NoSQL databases, such as document, key-value and graph stores, trade some of those guarantees for flexible schemas and easier horizontal scaling.

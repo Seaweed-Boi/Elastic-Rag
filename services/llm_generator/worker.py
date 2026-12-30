@@ -1,109 +1,92 @@
-import os
-import time
+"""LLM worker: takes prompts from this replica's own queue and stores the answers."""
 import json
-import requests
+import os
+import threading
+import time
+
 import redis
 from dotenv import load_dotenv
 
 load_dotenv()
 
+from llm_client import generate  # noqa: E402  (reads its settings at import time)
+
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
-REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
-LLM_API_PATH = os.getenv("LLM_API_PATH", "/generate")
-LLM_SERVICE_URL = os.getenv("LLM_SERVICE_URL", f"http://localhost:8000")
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+REPLICA_INDEX = int(os.getenv("REPLICA_INDEX", "0"))
+QUEUE_IN = f"job:llm_in:{REPLICA_INDEX}"
+# Jobs being worked on stay here until done, so a crash doesn't lose them
+PROCESSING = f"{QUEUE_IN}:processing"
+BLOCK_SECONDS = 5
+RESULT_TTL = 300
+HEARTBEAT_SECONDS = 3
+HEARTBEAT_TTL = 10  # how soon a dead worker stops getting new jobs
 
-QUEUE_IN = os.getenv("LLM_IN_QUEUE", "job:llm_in")
 
-# Retry and fallback configuration
-MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "5"))
-INITIAL_BACKOFF = float(os.getenv("LLM_INITIAL_BACKOFF", "0.5"))
-ENABLE_FALLBACK = os.getenv("LLM_ENABLE_FALLBACK", "true").lower() in ("1", "true", "yes")
+def connect() -> redis.Redis:
+    # The socket timeout must be longer than the blocking pop, or idle waits raise errors
+    return redis.Redis(
+        host=REDIS_HOST, port=REDIS_PORT, decode_responses=True, socket_timeout=BLOCK_SECONDS + 10
+    )
 
 
-def worker_loop():
-    r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
-    print(f"LLM generator worker listening on {QUEUE_IN}")
-
+def heartbeat_loop() -> None:
+    """Tell the gateway this replica is alive, even during a slow LLM call."""
+    r = connect()
     while True:
-        item = r.blpop(QUEUE_IN, timeout=5)
-        if not item:
-            time.sleep(0.1)
-            continue
-
-        _, raw = item
         try:
-            job = json.loads(raw)
-        except Exception:
-            try:
-                job = json.loads(raw.decode())
-            except Exception:
-                print("LLM worker: invalid payload, skipping")
-                continue
-
-        job_id = job.get("job_id")
-        prompt = job.get("augmented_prompt") or job.get("prompt")
-        if not job_id or not prompt:
-            print(f"LLM worker: job missing job_id or prompt, skipping. job_id={job_id}, prompt_field={prompt}. Full job: {job}")
-            continue
-
-        print(f"[{job_id}] Processing LLM job. Prompt length: {len(prompt) if prompt else 0}")
-
-        start = time.time()
-
-        # Prefer selected_replica passed through the pipeline; otherwise use configured service URL
-        selected = job.get("selected_replica")
-        primary_target = (selected.rstrip('/') + LLM_API_PATH) if selected else f"{LLM_SERVICE_URL}{LLM_API_PATH}"
-        
-        print(f"[{job_id}] Calling {primary_target} with prompt of {len(prompt)} chars")
-
-        # Try the primary target with retries, then fall back to local if configured
-        answer = None
-        backoff = INITIAL_BACKOFF
-        for attempt in range(1, MAX_RETRIES + 1):
-            try:
-                resp = requests.post(primary_target, json={"prompt": prompt, "job_id": job_id}, timeout=10)
-                resp.raise_for_status()
-                out = resp.json()
-                answer = out.get("answer") or out.get("response") or out
-                print(f"[{job_id}] Got response: {answer}")
-                break
-            except requests.exceptions.RequestException as e:
-                print(f"[{job_id}] Attempt {attempt}/{MAX_RETRIES} failed to call {primary_target}: {e}")
-                if attempt < MAX_RETRIES:
-                    time.sleep(backoff)
-                    backoff *= 2
-                    continue
-                else:
-                    # Last attempt failed — will try fallback
-                    last_exc = e
-
-        # Fallback: try local configured URL if primary failed and a different local service is available
-        if answer is None and ENABLE_FALLBACK and LLM_SERVICE_URL:
-            try:
-                fallback_target = f"{LLM_SERVICE_URL}{LLM_API_PATH}"
-                print(f"Primary target failed; trying fallback {fallback_target}")
-                resp = requests.post(fallback_target, json={"prompt": prompt, "job_id": job_id}, timeout=10)
-                resp.raise_for_status()
-                out = resp.json()
-                answer = out.get("answer") or out.get("response") or out
-                print(f"[{job_id}] Fallback response: {answer}")
-            except Exception as e:
-                answer = f"LLM call failed: {last_exc if 'last_exc' in locals() else e}"
-                print(f"[{job_id}] Fallback also failed: {answer}")
-
-        latency_ms = (time.time() - start) * 1000
-
-        completion_key = f"job:completion:{job_id}"
-        payload = {"job_id": job_id, "answer": answer, "latency_ms": latency_ms}
-        try:
-            r.set(completion_key, json.dumps(payload), ex=3600)
-            print(f"[{job_id}] ✓ Completion written: {payload}")
-        except Exception as e:
-            print(f"Failed to write completion key for {job_id}: {e}")
+            r.set(f"llm:alive:{REPLICA_INDEX}", 1, ex=HEARTBEAT_TTL)
+        except redis.RedisError as exc:
+            print(f"Heartbeat failed: {exc}")
+        time.sleep(HEARTBEAT_SECONDS)
 
 
-if __name__ == '__main__':
+def handle_job(r: redis.Redis, raw: str) -> None:
+    job = json.loads(raw)
+    job_id = job["job_id"]
+    deadline = job.get("deadline")
+    if deadline is not None and time.time() > deadline:
+        print(f"[{job_id}] Dropped: past its deadline")
+        return
+    start = time.monotonic()
     try:
-        worker_loop()
-    except KeyboardInterrupt:
-        print("LLM generator worker exiting")
+        result = {
+            "answer": generate(job["prompt"], job_id, deadline),
+            "retrieved_docs": job.get("retrieved_docs", []),
+        }
+        print(f"[{job_id}] Answered in {time.monotonic() - start:.2f}s")
+    except Exception as exc:
+        print(f"[{job_id}] Generation failed: {exc}")
+        result = {"error": f"Generation failed: {exc}"}
+    result["replica_index"] = REPLICA_INDEX
+    r.set(f"job:completion:{job_id}", json.dumps({"job_id": job_id, **result}), ex=RESULT_TTL)
+
+
+def recover(r: redis.Redis) -> None:
+    """Put back jobs a previous run of this worker took but didn't finish."""
+    while r.lmove(PROCESSING, QUEUE_IN, "RIGHT", "LEFT"):
+        pass
+
+
+def main() -> None:
+    threading.Thread(target=heartbeat_loop, daemon=True).start()
+    r = connect()
+    print(f"LLM worker listening on {QUEUE_IN}")
+    while True:
+        try:
+            recover(r)
+            while True:
+                raw = r.blmove(QUEUE_IN, PROCESSING, BLOCK_SECONDS, "LEFT", "RIGHT")
+                if raw:
+                    try:
+                        handle_job(r, raw)
+                    finally:
+                        # Only a crash leaves the job here; an exception must not loop it
+                        r.lrem(PROCESSING, 1, raw)
+        except Exception as exc:
+            print(f"LLM worker error: {exc}")
+            time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()

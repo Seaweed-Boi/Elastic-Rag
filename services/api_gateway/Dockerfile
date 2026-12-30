@@ -1,34 +1,16 @@
-# Use a slim Python image for smaller size
 FROM python:3.11-slim
 
-# Set environment variables
-ENV PYTHONUNBUFFERED=1
-ENV APP_HOME=/app
-ENV PORT=8000
+WORKDIR /app
 
-# Set the working directory
-WORKDIR $APP_HOME
-
-# Install curl for healthcheck and build dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 
-# Copy only the requirements file first to leverage Docker cache
+# The cache mount keeps finished downloads, so a failed build doesn't start over
+ENV PYTHONUNBUFFERED=1 PIP_DEFAULT_TIMEOUT=60 PIP_RETRIES=10
 COPY requirements.txt .
+RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt
 
-# Install dependencies
-RUN pip install --no-cache-dir -r requirements.txt
+COPY app.py health.py ./
 
-# Copy the rest of the application code
-COPY app.py .
-COPY health.py .
-
-# Expose the port the app runs on
-EXPOSE $PORT
-
-# Command to run the application using Gunicorn with Uvicorn workers (production setup)
-CMD ["gunicorn", "--workers", "4", "--worker-class", "uvicorn.workers.UvicornWorker", "--bind", "0.0.0.0:8000", "app:app"]
-
-# Health check
-HEALTHCHECK --interval=15s --timeout=2s --start-period=10s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8000/live || exit 1
-
+EXPOSE 8000
+# One async process: metrics and in-flight counts are kept in memory
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]

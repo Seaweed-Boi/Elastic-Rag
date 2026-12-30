@@ -1,72 +1,37 @@
-import os
-import json
+"""HTTP side of the LLM generator: health checks and a direct /generate endpoint."""
 import time
-import requests
+
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-from dotenv import load_dotenv
-from app.health import router as health_router
-# --- Configuration ---
-load_dotenv()
-# LLM service details (from .env/docker-compose)
-LLM_SERVICE_URL = os.getenv("LLM_SERVICE_URL", "http://mock_llm:8000")
-LLM_MOCK_FALLBACK = os.getenv("LLM_MOCK_FALLBACK", "false").lower() in ("1", "true", "yes")
 
-# --- FastAPI Setup ---
-app = FastAPI(title="LLM Generator Service", version="1.0")
+load_dotenv()
+
+from health import router as health_router  # noqa: E402
+from llm_client import LLMError, generate  # noqa: E402  (reads its settings at import time)
+
+app = FastAPI(title="LLM Generator Service", version="1.1")
 app.include_router(health_router)
-# --- Pydantic Data Models ---
+
+
 class GeneratorRequest(BaseModel):
-    """Input model received from the Redis queue/API Gateway."""
     prompt: str
-    job_id: str
-    
+    job_id: str = ""
+
+
 class GeneratorResponse(BaseModel):
-    """Output model for the final answer."""
     job_id: str
     answer: str
     latency_ms: float
 
-# Health endpoints are now in health.py router
 
-# --- Main Inference Endpoint ---
 @app.post("/generate", response_model=GeneratorResponse)
-async def generate_response(request: GeneratorRequest):
-    """
-    Receives an augmented prompt, calls the LLM service, and returns the final answer 
-    with measured latency (CRITICAL for P99 measurement).
-    """
-    start_time = time.time()
-    
-    # 1. Prepare the payload for the LLM service
-    payload = {
-        "query": request.prompt
-    }
-    
+def generate_response(request: GeneratorRequest):
+    start = time.monotonic()
     try:
-        # 2. Call the LLM service
-        response = requests.post(f"{LLM_SERVICE_URL}/generate", json=payload, timeout=60)
-        response.raise_for_status()
-
-        # 3. Parse the generated text
-        data = response.json()
-        generated_text = data.get("answer", data.get("response", "Error: No response text found.")).strip()
-
-    except requests.exceptions.RequestException as e:
-        print(f"LLM Service Request Error for Job {request.job_id}: {e}")
-        if LLM_MOCK_FALLBACK:
-            mock_text = f"[MOCK LLM] Echo: {request.prompt[:300]}"
-            generated_text = mock_text
-        else:
-            raise HTTPException(status_code=500, detail=f"Failed to get response from LLM service: {e}")
-
-    # 4. Measure Latency (The key measurement for the RL scaling demo)
-    end_time = time.time()
-    latency_ms = (end_time - start_time) * 1000
-
-    # 5. Return the final result
+        answer = generate(request.prompt, request.job_id)
+    except LLMError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     return GeneratorResponse(
-        job_id=request.job_id,
-        answer=generated_text,
-        latency_ms=latency_ms
+        job_id=request.job_id, answer=answer, latency_ms=(time.monotonic() - start) * 1000
     )

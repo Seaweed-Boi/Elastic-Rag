@@ -1,167 +1,139 @@
-import os
-import time
+"""Retriever: finds relevant chunks in Qdrant and builds the LLM prompt."""
 import json
-import redis
-import numpy as np
-from dotenv import load_dotenv
-from qdrant_client import QdrantClient, models
-from pydantic import BaseModel, Field
+import os
+import socket
+import time
+from pathlib import Path
 
-# Load environment variables from .env file (if it exists)
+import redis
+from dotenv import load_dotenv
+from qdrant_client import QdrantClient
+
 load_dotenv()
 
-# --- Pydantic Models ---
-class RAGJob(BaseModel):
-    """Schema for the RAG job data received from the Encoder Service."""
-    job_id: str = Field(..., description="Unique ID for tracking the job.")
-    query: str = Field(..., description="The original user query.")
-    vector: list[float] = Field(..., description="The encoded query vector.")
-    selected_replica_index: int | None = Field(None, description="Index of selected LLM replica (for load tracking only).")
-    timestamp: float = Field(default_factory=time.time, description="Time job was queued.")
-
-class AugmentedPromptJob(BaseModel):
-    """Schema for the job data published to the LLM Generator Service."""
-    job_id: str = Field(..., description="Unique ID for tracking the job.")
-    augmented_prompt: str = Field(..., description="The final prompt including retrieved context.")
-    retrieval_time: float = Field(default_factory=time.time, description="Time retrieval was completed.")
-
-# --- Configuration ---
-# Environment Variables
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
-REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 QDRANT_HOST = os.getenv("QDRANT_HOST", "qdrant")
-QDRANT_PORT = int(os.getenv("QDRANT_PORT", 6333)) # Qdrant gRPC default port is 6334, REST default is 6333
-
-# Queue names (align with encoder/llm naming)
-ENCODER_QUEUE = os.getenv("ENCODER_QUEUE", "job:retriever_in") # Input queue from encoder
-LLM_QUEUE = os.getenv("LLM_QUEUE", "job:llm_in")           # Output queue to LLM generator
-
-# RAG configuration
+QDRANT_PORT = int(os.getenv("QDRANT_PORT", "6333"))
 QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "rag_collection")
-VECTOR_SIZE = int(os.getenv("VECTOR_SIZE", 384)) # Match all-MiniLM-L6-v2 vector size
-K_HITS = int(os.getenv("K_HITS", 3)) # Number of chunks to retrieve
+K_HITS = int(os.getenv("K_HITS", "3"))
+SCORE_THRESHOLD = float(os.getenv("SCORE_THRESHOLD", "0.3"))
 
-# --- Initialize Clients ---
-def initialize_clients():
-    """Initializes Redis and Qdrant connections."""
-    print("Initializing clients...")
-    
-    # Redis Client (Message Queue)
-    r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
-    r.ping()
-    print(f"Connected to Redis at {REDIS_HOST}:{REDIS_PORT}")
+QUEUE_IN = "job:retriever_in"
+# Jobs being worked on stay here until done, so a crash doesn't lose them
+PROCESSING = f"{QUEUE_IN}:processing:{os.getenv('WORKER_ID') or socket.gethostname()}"
+LLM_QUEUE_PREFIX = "job:llm_in"
+ALIVE_PREFIX = "llm:alive"
+BLOCK_SECONDS = 5
+RESULT_TTL = 300
+HEARTBEAT_FILE = Path("/tmp/heartbeat")  # checked by the Compose health check
 
-    # Qdrant Client (Note: using REST API port)
-    qdrant_client = QdrantClient(host=QDRANT_HOST, port=QDRANT_PORT)
-    
-    # Check if collection exists and ensure a mock setup for testing
+
+def expired(job: dict) -> bool:
+    """True once the gateway has stopped waiting for this job."""
+    return time.time() > job.get("deadline", float("inf"))
+
+
+def retrieve(qdrant: QdrantClient, vector: list[float]) -> list[str]:
     try:
-        qdrant_client.get_collection(collection_name=QDRANT_COLLECTION)
-        print(f"Connected to Qdrant Collection: {QDRANT_COLLECTION}")
-    except Exception as e:
-        print(f"Qdrant Collection '{QDRANT_COLLECTION}' not found. Creating mock data.")
-        
-        # Create a basic collection for the RAG data
-        qdrant_client.recreate_collection(
+        hits = qdrant.query_points(
             collection_name=QDRANT_COLLECTION,
-            vectors_config=models.VectorParams(size=VECTOR_SIZE, distance=models.Distance.COSINE)
-        )
-        
-        # Add mock documents (vectors are random, only for successful execution)
-        points = [
-            models.PointStruct(id=1, vector=np.random.rand(VECTOR_SIZE).tolist(), payload={"document": "The RAG pipeline uses an Asynchronous Message Queue for decoupling."}),
-            models.PointStruct(id=2, vector=np.random.rand(VECTOR_SIZE).tolist(), payload={"document": "Qdrant is a powerful, distributed vector database."}),
-            models.PointStruct(id=3, vector=np.random.rand(VECTOR_SIZE).tolist(), payload={"document": "The LLM Generator service is the final step in the inference process."})
-        ]
-        qdrant_client.upsert(collection_name=QDRANT_COLLECTION, points=points, wait=True)
-        print("Mock Qdrant data added successfully.")
-        
-    return r, qdrant_client
+            query=vector,
+            limit=K_HITS,
+            with_payload=True,
+            score_threshold=SCORE_THRESHOLD,
+        ).points
+    except Exception:
+        # Checked only on failure, so a normal query costs one round trip
+        if not qdrant.collection_exists(QDRANT_COLLECTION) and not _is_alias(qdrant):
+            raise RuntimeError(
+                f"Collection '{QDRANT_COLLECTION}' doesn't exist. Run the ingestion first."
+            ) from None
+        raise
+    return [hit.payload["document"] for hit in hits]
 
-# --- Main Logic ---
 
-def create_augmented_prompt(query: str, retrieved_context: list[str]) -> str:
-    """
-    Constructs the final prompt with context and instructions for the LLM.
-    """
-    context_text = "\n---\n".join(retrieved_context)
-    
-    prompt = (
-        "You are an expert RAG system. Use the provided context to answer the user's question. "
-        "If the context does not contain the answer, state that you cannot answer based on the provided documents.\n\n"
-        f"CONTEXT:\n{context_text}\n\n"
+def _is_alias(qdrant: QdrantClient) -> bool:
+    aliases = qdrant.get_aliases().aliases
+    return any(alias.alias_name == QDRANT_COLLECTION for alias in aliases)
+
+
+def build_prompt(query: str, documents: list[str]) -> str:
+    context = "\n---\n".join(documents) or "(no relevant documents found)"
+    return (
+        "Use the provided context to answer the user's question. "
+        "If the context does not contain the answer, say that you cannot answer "
+        "based on the provided documents.\n\n"
+        f"CONTEXT:\n{context}\n\n"
         f"USER QUESTION: {query}"
     )
-    return prompt
-
-def worker_loop(r: redis.Redis, qdrant_client: QdrantClient):
-    """
-    The main loop that listens to the Redis queue for new jobs.
-    """
-    print(f"Retriever Service is listening on Redis queue: {ENCODER_QUEUE}")
-    
-    while True:
-        # Blocking List POP (BLPOP) to wait for new messages
-        job_data = r.blpop(ENCODER_QUEUE, timeout=1)
-        
-        if job_data:
-            queue_name, serialized_job = job_data
-            
-            try:
-                # 1. Parse the incoming job data
-                job_dict = json.loads(serialized_job)
-                job = RAGJob(**job_dict)
-                job_id = job.job_id
-
-                print(f"[{job_id}] Job received. Starting retrieval for query: '{job.query[:50]}...'")
-
-                # 2. Perform Vector Search (the core retrieval step using Qdrant)
-                start_time = time.time()
-                
-                search_result = qdrant_client.search(
-                    collection_name=QDRANT_COLLECTION,
-                    query_vector=job.vector, # The encoded vector from the encoder service
-                    limit=K_HITS,
-                    with_payload=True, # Ensure we get the document text
-                    score_threshold=0.5 # Optional: Filter out low-relevance results
-                )
-                
-                # Extract the document text from the payload
-                retrieved_docs = [hit.payload['document'] for hit in search_result]
-                
-                end_time = time.time()
-                
-                print(f"[{job_id}] Retrieval complete in {end_time - start_time:.4f}s. Found {len(retrieved_docs)} chunks.")
-
-                # 3. Augment the Prompt
-                augmented_prompt = create_augmented_prompt(job.query, retrieved_docs)
-
-                # 4. Publish the Augmented Prompt to the next queue (LLM Generator)
-                output_job = AugmentedPromptJob(
-                    job_id=job_id,
-                    augmented_prompt=augmented_prompt,
-                    retrieval_time=time.time()
-                )
-                
-                # Push the job to the LLM queue
-                r.rpush(LLM_QUEUE, output_job.model_dump_json())
-                print(f"[{job_id}] Augmented prompt published to queue: {LLM_QUEUE}")
-
-            except redis.exceptions.ConnectionError as e:
-                print(f"ERROR: Redis connection lost. Retrying in 5s. {e}")
-                time.sleep(5)
-            except Exception as e:
-                print(f"ERROR: Failed to process job: {e}")
-                # Log faulty job content and continue
-                print(f"Faulty job content: {serialized_job if 'serialized_job' in locals() else 'N/A'}")
-        
-        # A small non-blocking sleep is fine to yield control.
-        time.sleep(0.1)
 
 
-if __name__ == '__main__':
+def pick_live_replica(r: redis.Redis, chosen: int) -> int:
+    """Keep the gateway's choice unless that worker has stopped sending heartbeats."""
+    if r.exists(f"{ALIVE_PREFIX}:{chosen}"):
+        return chosen
+    alive = sorted(int(key.rsplit(":", 1)[1]) for key in r.scan_iter(f"{ALIVE_PREFIX}:*"))
+    if not alive:
+        raise RuntimeError("No LLM workers are available")
+    print(f"LLM worker {chosen} is down, rerouting to {alive[0]}")
+    return alive[0]
+
+
+def handle_job(r: redis.Redis, qdrant: QdrantClient, raw: str) -> None:
+    job = json.loads(raw)
+    job_id = job["job_id"]
+    if expired(job):
+        print(f"[{job_id}] Dropped: past its deadline")
+        return
     try:
-        redis_client, qdrant_client = initialize_clients()
-        worker_loop(redis_client, qdrant_client)
-    except Exception as e:
-        print(f"FATAL ERROR: Service initialization failed: {e}")
+        documents = retrieve(qdrant, job["vector"])
+        print(f"[{job_id}] Found {len(documents)} chunks")
+        replica = pick_live_replica(r, job["replica_index"])
+        output = {
+            "job_id": job_id,
+            "prompt": build_prompt(job["query"], documents),
+            "retrieved_docs": documents,
+            "replica_index": replica,
+            "deadline": job.get("deadline"),
+        }
+        # Each LLM worker has its own queue
+        r.rpush(f"{LLM_QUEUE_PREFIX}:{replica}", json.dumps(output))
+    except Exception as exc:
+        print(f"[{job_id}] Retrieval failed: {exc}")
+        error = json.dumps({"job_id": job_id, "error": f"Retrieval failed: {exc}"})
+        r.set(f"job:completion:{job_id}", error, ex=RESULT_TTL)
+
+
+def recover(r: redis.Redis) -> None:
+    """Put back jobs a previous run of this worker took but didn't finish."""
+    while r.lmove(PROCESSING, QUEUE_IN, "RIGHT", "LEFT"):
+        pass
+
+
+def main() -> None:
+    # The socket timeout must be longer than the blocking pop, or idle waits raise errors
+    r = redis.Redis(
+        host=REDIS_HOST, port=REDIS_PORT, decode_responses=True, socket_timeout=BLOCK_SECONDS + 10
+    )
+    qdrant = QdrantClient(host=QDRANT_HOST, port=QDRANT_PORT)
+    print(f"Retriever listening on {QUEUE_IN}")
+    while True:
+        try:
+            recover(r)
+            while True:
+                raw = r.blmove(QUEUE_IN, PROCESSING, BLOCK_SECONDS, "LEFT", "RIGHT")
+                HEARTBEAT_FILE.touch()
+                if raw:
+                    try:
+                        handle_job(r, qdrant, raw)
+                    finally:
+                        # Only a crash leaves the job here; an exception must not loop it
+                        r.lrem(PROCESSING, 1, raw)
+        except Exception as exc:
+            print(f"Retriever worker error: {exc}")
+            time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()

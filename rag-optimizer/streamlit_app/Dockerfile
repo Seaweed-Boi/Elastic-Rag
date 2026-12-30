@@ -4,7 +4,7 @@ WORKDIR /app
 
 COPY . /app
 
-RUN pip install --no-cache-dir streamlit pillow
+RUN --mount=type=cache,target=/root/.cache/pip pip install streamlit==1.68.0 requests==2.34.2
 
 EXPOSE 8501
 

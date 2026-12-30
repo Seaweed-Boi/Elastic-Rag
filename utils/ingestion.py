@@ -1,146 +1,123 @@
-"""Ingest sample corpus into Qdrant using sentence-transformers.
+"""Load data/corpus.txt into Qdrant.
 
-This script will:
-- read data/corpus.txt
-- chunk it (simple split by paragraphs)
-- compute embeddings with all-MiniLM-L6-v2
-- create or recreate a Qdrant collection named 'rag_knowledge'
-- upsert points with payload {"document": <chunk_text>}
+Chunks are embedded by the running encoder service, so documents and queries always use
+the same model. Runs automatically with `docker compose up`; to re-run it after editing
+the corpus: docker compose run --rm ingest
 
-Usage: python utils/ingestion.py
+The data goes into a new collection named after a fingerprint of the corpus and model,
+and the `rag_collection` alias is then switched to it in one step, so queries never see
+a missing or half-loaded collection. If nothing changed since the last run, nothing is
+reloaded. Set INGEST_FORCE=1 to reload anyway.
 """
+import hashlib
 import os
-import json
-from typing import List
-
-from sentence_transformers import SentenceTransformer
-from qdrant_client import QdrantClient, models
-
-MODEL = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
-QDRANT_HOST = os.getenv("QDRANT_HOST", "localhost")
-QDRANT_PORT = int(os.getenv("QDRANT_PORT", 6333))
-COLLECTION = os.getenv("QDRANT_COLLECTION_NAME", "rag_knowledge")
-VECTOR_SIZE = int(os.getenv("VECTOR_DIMENSION", 384))
-
-
-def load_corpus(path: str) -> List[str]:
-    if not os.path.exists(path):
-        raise FileNotFoundError(path)
-    text = open(path, "r", encoding="utf-8").read()
-    # Simple paragraph splitting
-    chunks = [p.strip() for p in text.split("\n\n") if p.strip()]
-    return chunks
-
-
-def embed_chunks(chunks: List[str]):
-    model = SentenceTransformer(MODEL)
-    embeddings = model.encode(chunks, convert_to_tensor=False)
-    return embeddings
-
-
-def main():
-    corpus = load_corpus("data/corpus.txt")
-    print(f"Loaded {len(corpus)} chunks from data/corpus.txt")
-    embeddings = embed_chunks(corpus)
-
-    client = QdrantClient(host=QDRANT_HOST, port=QDRANT_PORT)
-    # Recreate collection (safe for dev only)
-    try:
-        client.recreate_collection(collection_name=COLLECTION, vectors_config=models.VectorParams(size=VECTOR_SIZE, distance=models.Distance.COSINE))
-    except Exception:
-        # If recreate fails, try create
-        client.create_collection(collection_name=COLLECTION, vectors_config=models.VectorParams(size=VECTOR_SIZE, distance=models.Distance.COSINE))
-
-    points = []
-    for i, (chunk, emb) in enumerate(zip(corpus, embeddings), start=1):
-        points.append(models.PointStruct(id=i, vector=emb.tolist(), payload={"document": chunk}))
-
-    client.upsert(collection_name=COLLECTION, points=points, wait=True)
-    print(f"Upserted {len(points)} points into Qdrant collection '{COLLECTION}'")
-
-
-if __name__ == '__main__':
-    main()
-import os
+import sys
 import time
-import numpy as np
-from dotenv import load_dotenv
+from collections.abc import Callable
+
+import httpx
 from qdrant_client import QdrantClient, models
-from sentence_transformers import SentenceTransformer
 
-# Load .env variables
-load_dotenv()
+CORPUS_PATH = os.getenv("CORPUS_PATH", "data/corpus.txt")
+ENCODER_URL = os.getenv("ENCODER_URL", "http://localhost:8001")
+QDRANT_HOST = os.getenv("QDRANT_HOST", "localhost")
+QDRANT_PORT = int(os.getenv("QDRANT_PORT", "6333"))
+COLLECTION = os.getenv("QDRANT_COLLECTION", "rag_collection")
+FORCE = os.getenv("INGEST_FORCE", "") not in ("", "0", "false")
+MAX_CHARS = 800
 
-# Configuration from .env
-QDRANT_HOST = os.getenv("QDRANT_HOST")
-QDRANT_PORT = os.getenv("QDRANT_PORT")
-QDRANT_COLLECTION_NAME = os.getenv("QDRANT_COLLECTION_NAME")
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL")
-VECTOR_DIMENSION = 384 # For all-MiniLM-L6-v2
+# Encodes one text, returning (vector, model name)
+Encoder = Callable[[str], tuple[list[float], str]]
 
-DATA_PATH = os.path.join(os.path.dirname(__file__), '../data/corpus.txt')
 
-def load_data(file_path):
-    """Loads and chunks the text data."""
-    with open(file_path, 'r') as f:
-        full_text = f.read()
-    
-    # Simple fixed-size chunking for hackathon speed
-    chunk_size = 500 
-    overlap = 50
+def chunk_text(text: str, max_chars: int = MAX_CHARS) -> list[str]:
+    """Split on blank lines, then split paragraphs that are too long at word boundaries."""
     chunks = []
-    
-    i = 0
-    while i < len(full_text):
-        chunk = full_text[i:i + chunk_size]
-        chunks.append(chunk)
-        i += chunk_size - overlap
-    
+    for paragraph in text.split("\n\n"):
+        current = ""
+        for word in paragraph.split():
+            if current and len(current) + 1 + len(word) > max_chars:
+                chunks.append(current)
+                current = word
+            else:
+                current = f"{current} {word}".strip()
+        if current:
+            chunks.append(current)
     return chunks
 
-def run_ingestion():
-    """Initializes Qdrant and uploads vectors in batches."""
-    print("--- Starting Qdrant Ingestion Pipeline ---")
-    
-    # 1. Initialize Clients and Model
-    qdrant_client = QdrantClient(host=QDRANT_HOST, port=QDRANT_PORT, timeout=10)
-    embedding_model = SentenceTransformer(EMBEDDING_MODEL, device='cpu')
-    
-    # 2. Load and Chunk Data
-    chunks = load_data(DATA_PATH)
-    print(f"Loaded {len(chunks)} chunks for indexing.")
-    
-    # 3. Create or Recreate Collection
-    qdrant_client.recreate_collection(
-        collection_name=QDRANT_COLLECTION_NAME,
-        vectors_config=models.VectorParams(size=VECTOR_DIMENSION, distance=models.Distance.COSINE)
-    )
-    print(f"Collection '{QDRANT_COLLECTION_NAME}' created/recreated.")
-    
-    # 4. Generate Embeddings and Upsert Points
-    # Generate all embeddings at once for simplicity, then structure points
-    vectors = embedding_model.encode(chunks, show_progress_bar=True).tolist()
-    
-    points = []
-    for i, (vector, chunk) in enumerate(zip(vectors, chunks)):
-        points.append(
-            models.PointStruct(
-                id=i,
-                vector=vector,
-                # Store the original text (chunk) as payload for retrieval
-                payload={"text": chunk, "source_id": f"doc_{i}"}
-            )
-        )
 
-    # Upsert data in a single batch (or multiple batches for larger data)
-    qdrant_client.upsert(
-        collection_name=QDRANT_COLLECTION_NAME,
-        points=points,
-        wait=True
+def version_name(chunks: list[str], model: str) -> str:
+    digest = hashlib.sha256("\0".join([model, *chunks]).encode()).hexdigest()
+    return f"{COLLECTION}_{digest[:12]}"
+
+
+def alias_target(qdrant: QdrantClient) -> str | None:
+    for alias in qdrant.get_aliases().aliases:
+        if alias.alias_name == COLLECTION:
+            return alias.collection_name
+    return None
+
+
+def ingest(qdrant: QdrantClient, chunks: list[str], encode: Encoder, force: bool = False) -> bool:
+    """Load chunks behind the alias. Returns False if they were already loaded."""
+    # The first call can be slow because the encoder may still be downloading its model
+    first_vector, model = encode(chunks[0])
+    name = version_name(chunks, model)
+    current = alias_target(qdrant)
+    # A forced reload gets a suffix, so it never overwrites the collection being served
+    up_to_date = current is not None and (current == name or current.startswith(f"{name}_"))
+    if up_to_date and not force:
+        print(f"'{COLLECTION}' is already up to date ({current}), nothing to do")
+        return False
+    if up_to_date:
+        name = f"{name}_{time.time_ns()}"
+
+    # Embed everything before touching Qdrant, so a failure leaves the old data serving
+    vectors = [first_vector] + [encode(chunk)[0] for chunk in chunks[1:]]
+    if qdrant.collection_exists(name):
+        qdrant.delete_collection(name)  # left over from an interrupted or forced run
+    qdrant.create_collection(
+        name,
+        vectors_config=models.VectorParams(size=len(first_vector), distance=models.Distance.COSINE),
     )
-    
-    print(f"Ingestion complete. Total points in Qdrant: {len(points)}")
+    qdrant.upsert(name, wait=True, points=[
+        models.PointStruct(id=i, vector=vector, payload={"document": chunk})
+        for i, (chunk, vector) in enumerate(zip(chunks, vectors))
+    ])
+
+    if current is None and qdrant.collection_exists(COLLECTION):
+        # Older versions stored the data directly in a collection with the alias's name.
+        # It must go before the alias can take its name: a one-time gap of a moment.
+        qdrant.delete_collection(COLLECTION)
+    operations = [models.CreateAliasOperation(
+        create_alias=models.CreateAlias(collection_name=name, alias_name=COLLECTION)
+    )]
+    if current is not None:
+        operations.insert(0, models.DeleteAliasOperation(
+            delete_alias=models.DeleteAlias(alias_name=COLLECTION)
+        ))
+    qdrant.update_collection_aliases(change_aliases_operations=operations)  # atomic switch
+    if current is not None and current != name:
+        qdrant.delete_collection(current)
+    print(f"Ingested {len(chunks)} chunks into {name}, now served as '{COLLECTION}'")
+    return True
+
+
+def main() -> None:
+    with open(CORPUS_PATH, encoding="utf-8") as f:
+        chunks = chunk_text(f.read())
+    if not chunks:
+        sys.exit(f"{CORPUS_PATH} is empty, nothing to ingest")
+
+    with httpx.Client(timeout=600) as client:
+        def encode(text: str) -> tuple[list[float], str]:
+            response = client.post(f"{ENCODER_URL}/encode", json={"text": text})
+            response.raise_for_status()
+            body = response.json()
+            return body["vector"], body["model"]
+
+        ingest(QdrantClient(host=QDRANT_HOST, port=QDRANT_PORT), chunks, encode, FORCE)
+
 
 if __name__ == "__main__":
-    # Ensure you have a placeholder corpus.txt file in the data/ directory before running.
-    run_ingestion()
+    main()

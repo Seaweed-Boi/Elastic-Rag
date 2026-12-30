@@ -5,7 +5,7 @@ import asyncio
 import statistics
 import httpx
 
-# API Gateway URL (port 8000 is the external API gateway port in docker-compose.clean.yml)
+# API Gateway URL (port 8000 is the external API gateway port in docker-compose.yml)
 API_URL = os.getenv("API_URL", "http://localhost:8000/query")
 CONCURRENCY = int(os.getenv("LT_CONCURRENCY", 50))
 SAMPLE_QUERIES = [
@@ -33,11 +33,11 @@ async def run_test(concurrency: int = CONCURRENCY):
         tasks = [send_once(client, SAMPLE_QUERIES[i % len(SAMPLE_QUERIES)]) for i in range(concurrency)]
         results = await asyncio.gather(*tasks)
 
-    latencies = [r[1] for r in results if r[1] is not None]
+    latencies = [r[1] for r in results if r[2] is None]
     errors = [r[2] for r in results if r[2] is not None]
 
     if not latencies:
-        print("No successful requests")
+        print(f"No successful requests. Sample errors: {errors[:3]}")
         return
 
     lat_ms = [l * 1000 for l in latencies]
@@ -46,7 +46,7 @@ async def run_test(concurrency: int = CONCURRENCY):
     p50 = statistics.median(lat_ms)
     
     print(f"\n--- Load Test Results ---")
-    print(f"Total Requests: {len(lat_ms)}")
+    print(f"Total Requests: {len(results)}")
     print(f"Successful: {len(lat_ms)}, Errors: {len(errors)}")
     print(f"P50 (Median) latency (ms): {p50:.2f}")
     print(f"P95 latency (ms): {p95:.2f}")

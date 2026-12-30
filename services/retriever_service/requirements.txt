@@ -1,6 +1,4 @@
-fastapi
-uvicorn
-python-dotenv
-qdrant-client
-redis
-numpy
+qdrant-client==1.20.1
+httpx==0.29.0
+redis==8.2.1
+python-dotenv==1.2.4

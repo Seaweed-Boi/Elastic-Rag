@@ -1,135 +1,126 @@
-import os
-import numpy as np
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-from dotenv import load_dotenv
-import logging
-
-import os
-import time
-import json
+"""Encoder: turns text into vectors, over HTTP (/encode) and as a Redis queue worker."""
 import asyncio
-import numpy as np
+import json
+import os
+import socket
+import threading
+import time
+from contextlib import asynccontextmanager
+
+import redis.asyncio as redis
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-from dotenv import load_dotenv
-from typing import Any, Dict
-from app.health import router as health_router
-# We'll lazily import heavy libs inside functions to avoid startup crashes in constrained
-# environments. This module runs both an HTTP /encode endpoint and a background
-# Redis-backed worker that listens on `job:encoder_in` and writes to `job:retriever_in`.
+
+from health import router as health_router
 
 load_dotenv()
 MODEL_NAME = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
-VECTOR_DIMENSION = int(os.getenv("VECTOR_DIMENSION", 384))
 EMBEDDING_DEVICE = os.getenv("EMBEDDING_DEVICE", "cpu")
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
-REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+QUEUE_IN = "job:encoder_in"
+QUEUE_OUT = "job:retriever_in"
+# Jobs being worked on stay here until done, so a crash doesn't lose them
+PROCESSING = f"{QUEUE_IN}:processing:{os.getenv('WORKER_ID') or socket.gethostname()}"
+BLOCK_SECONDS = 5
+RESULT_TTL = 300
 
-app = FastAPI(title="Encoder Service")
+_model = None
+_model_lock = threading.Lock()
+
+
+def get_model():
+    """Load the model once, on first use. Raises if it can't be loaded."""
+    global _model
+    with _model_lock:
+        if _model is None:
+            # Imported here because it is slow, and /live should respond meanwhile
+            from sentence_transformers import SentenceTransformer
+
+            _model = SentenceTransformer(MODEL_NAME, device=EMBEDDING_DEVICE)
+        return _model
+
+
+def encode(text: str) -> list[float]:
+    return get_model().encode(text, convert_to_tensor=False).tolist()
+
+
+def expired(job: dict) -> bool:
+    """True once the gateway has stopped waiting for this job."""
+    return time.time() > job.get("deadline", float("inf"))
+
+
+async def handle_job(client, raw: str) -> None:
+    job = json.loads(raw)
+    job_id = job["job_id"]
+    if expired(job):
+        print(f"[{job_id}] Dropped: past its deadline")
+        return
+    try:
+        vector = await asyncio.to_thread(encode, job["query"])
+        await client.rpush(QUEUE_OUT, json.dumps({**job, "vector": vector}))
+    except Exception as exc:
+        print(f"[{job_id}] Encoding failed: {exc}")
+        error = json.dumps({"job_id": job_id, "error": f"Encoding failed: {exc}"})
+        await client.set(f"job:completion:{job_id}", error, ex=RESULT_TTL)
+
+
+async def worker_loop() -> None:
+    # The socket timeout must be longer than the blocking pop, or idle waits raise errors
+    client = redis.Redis(
+        host=REDIS_HOST, port=REDIS_PORT, decode_responses=True, socket_timeout=BLOCK_SECONDS + 10
+    )
+    try:
+        await asyncio.to_thread(get_model)
+        print("Encoder model loaded")
+    except Exception as exc:
+        print(f"Could not load the model yet, will retry on the next job: {exc}")
+    while True:
+        try:
+            # Put back jobs a previous run of this worker took but didn't finish
+            while await client.lmove(PROCESSING, QUEUE_IN, "RIGHT", "LEFT"):
+                pass
+            while True:
+                raw = await client.blmove(QUEUE_IN, PROCESSING, BLOCK_SECONDS, "LEFT", "RIGHT")
+                if raw:
+                    try:
+                        await handle_job(client, raw)
+                    finally:
+                        # Only a crash leaves the job here; an exception must not loop it
+                        await client.lrem(PROCESSING, 1, raw)
+        except Exception as exc:
+            print(f"Encoder worker error: {exc}")
+            await asyncio.sleep(2)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    task = asyncio.create_task(worker_loop())
+    yield
+    task.cancel()
+
+
+app = FastAPI(title="Encoder Service", lifespan=lifespan)
 app.include_router(health_router)
 
-class QueryRequest(BaseModel):
+
+class EncodeRequest(BaseModel):
     text: str
 
 
 class VectorResponse(BaseModel):
     vector: list[float]
-    dim: int = VECTOR_DIMENSION
-
-
-def get_redis_client():
-    try:
-        import redis
-
-        return redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=False)
-    except Exception:
-        return None
-
-
-def load_model():
-    # Lazy import model
-    try:
-        from sentence_transformers import SentenceTransformer
-
-        model = SentenceTransformer(MODEL_NAME, device=EMBEDDING_DEVICE)
-        return model
-    except Exception:
-        return None
-
-
-# Health endpoints are now in health.py router
+    dim: int
+    model: str  # lets ingestion tell when the embedding model has changed
 
 
 @app.post("/encode", response_model=VectorResponse)
-async def encode_query(request: QueryRequest):
-    m = load_model()
-    if m is None:
-        raise HTTPException(status_code=503, detail="Model unavailable")
-    if not request.text or request.text.strip() == "":
+async def encode_query(request: EncodeRequest):
+    if not request.text.strip():
         raise HTTPException(status_code=400, detail="Input text cannot be empty")
     try:
-        embedding = m.encode(request.text, convert_to_tensor=False)
-        return VectorResponse(vector=embedding.tolist(), dim=getattr(embedding, "shape", (len(embedding),))[0])
+        vector = await asyncio.to_thread(encode, request.text)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to generate embedding: {exc}")
-
-
-async def encoder_worker_loop(poll_interval: float = 1.0):
-    """Background loop: BRPOP from job:encoder_in, encode text, push to job:retriever_in."""
-    redis = get_redis_client()
-    if redis is None:
-        print("Encoder worker: redis client unavailable, exiting worker loop")
-        return
-
-    # Load model once
-    model = load_model()
-    if model is None:
-        print("Encoder worker: model could not be loaded; worker will retry every 10s")
-    while True:
-        try:
-            item = redis.brpop("job:encoder_in", timeout=5)
-            if not item:
-                await asyncio.sleep(poll_interval)
-                continue
-
-            _, raw = item
-            try:
-                job = json.loads(raw)
-            except Exception:
-                # if raw bytes already, try decode
-                try:
-                    job = json.loads(raw.decode())
-                except Exception:
-                    print("Encoder worker: invalid job payload, skipping")
-                    continue
-
-            text = job.get("text") or job.get("query")
-            job_id = job.get("job_id")
-            if not text or not job_id:
-                print("Encoder worker: job missing text or job_id, skipping")
-                continue
-
-            # Ensure model is loaded
-            if model is None:
-                model = load_model()
-                if model is None:
-                    # push an error status to completion and skip
-                    redis.set(f"job:completion:{job_id}", json.dumps({"error": "model unavailable"}))
-                    continue
-
-            vec = model.encode(text, convert_to_tensor=False)
-            # Use the key `query` for the original text so downstream services (retriever)
-            # which expect `query` (per the RAGJob model) can validate/parse the payload.
-            payload = {"job_id": job_id, "vector": vec.tolist(), "query": text, "selected_replica": job.get("selected_replica")}
-            redis.lpush("job:retriever_in", json.dumps(payload))
-        except Exception as exc:
-            print(f"Encoder worker loop error: {exc}")
-            await asyncio.sleep(5)
-
-
-@app.on_event("startup")
-async def startup_event():
-    # Start background encoder worker loop
-    asyncio.create_task(encoder_worker_loop())
-
+        raise HTTPException(status_code=503, detail=f"Encoding failed: {exc}") from exc
+    return VectorResponse(vector=vector, dim=len(vector), model=MODEL_NAME)

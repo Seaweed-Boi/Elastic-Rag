@@ -1,10 +1,34 @@
-version: '3.8'
+x-llm-env: &llm_env
+  REDIS_HOST: redis
+  LLM_SERVICE_URL: http://mock_llm:8000
+  # Leave LLM_API_BASE empty to use the mock. See .env.example.
+  LLM_API_BASE: ${LLM_API_BASE:-}
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  LLM_MODEL: ${LLM_MODEL:-}
 
+x-llm-generator: &llm_generator
+  build: ./services/llm_generator
+  depends_on:
+    redis:
+      condition: service_healthy
+    mock_llm:
+      condition: service_healthy
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://localhost:8000/live"]
+    interval: 15s
+    timeout: 5s
+    retries: 3
+    start_period: 20s
+
+# Every port is published on 127.0.0.1 only: nothing here has authentication, and
+# Docker's port rules bypass the host firewall. To reach a service from another
+# machine, drop the "127.0.0.1:" prefix on purpose.
 services:
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -13,120 +37,89 @@ services:
       start_period: 5s
 
   qdrant:
-    build:
-      context: ./services/qdrant
-      dockerfile: Dockerfile
+    build: ./services/qdrant
     ports:
-      - "6333:6333"
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrant_storage:/qdrant/storage
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:6333/collections || exit 1"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:6333/readyz"]
       interval: 15s
       timeout: 5s
       retries: 3
       start_period: 60s
-    volumes:
-      - qdrant_storage:/qdrant/storage 
-      
+
   mock_llm:
-    build:
-      context: ./services/mock_llm
-      dockerfile: Dockerfile
-    environment:
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - API_PORT=8000
+    build: ./services/mock_llm
     ports:
-      - "8888:8000"
-    depends_on:
-      - redis
+      - "127.0.0.1:8888:8000"
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8000/live || exit 1"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/live"]
       interval: 15s
       timeout: 5s
       retries: 3
       start_period: 10s
 
   llm_generator_1:
-    build:
-      context: ./services/llm_generator
-      dockerfile: Dockerfile
+    <<: *llm_generator
     environment:
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - API_PORT=8000
-      - LLM_SERVICE_URL=http://mock_llm:8000
-    ports:
-      - "11434:8000"
-    depends_on:
-      redis:
-        condition: service_healthy
-      mock_llm:
-        condition: service_healthy
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8000/live || exit 1"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-      start_period: 20s
+      <<: *llm_env
+      REPLICA_INDEX: 0
 
   llm_generator_2:
-    build:
-      context: ./services/llm_generator
-      dockerfile: Dockerfile
+    <<: *llm_generator
     environment:
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - API_PORT=8000
-      - LLM_SERVICE_URL=http://mock_llm:8000
-    ports:
-      - "11435:8000"
-    depends_on:
-      redis:
-        condition: service_healthy
-      mock_llm:
-        condition: service_healthy
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8000/live || exit 1"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-      start_period: 20s
+      <<: *llm_env
+      REPLICA_INDEX: 1
 
   api_gateway:
-    build:
-      context: ./services/api_gateway
-      dockerfile: Dockerfile
+    build: ./services/api_gateway
     environment:
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - API_PORT=8000
+      REDIS_HOST: redis
+      LLM_REPLICAS: 2 # must match the number of llm_generator services
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       redis:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8000/live || exit 1"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/live"]
       interval: 15s
       timeout: 5s
       retries: 3
       start_period: 10s
 
   encoder_service:
-    build:
-      context: ./services/encoder_service
-      dockerfile: Dockerfile
+    build: ./services/encoder_service
     environment:
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - EMBEDDING_MODEL=all-MiniLM-L6-v2
-      - EMBEDDING_DEVICE=cpu
-      - API_PORT=8000
+      REDIS_HOST: redis
+      EMBEDDING_MODEL: all-MiniLM-L6-v2
+      EMBEDDING_DEVICE: cpu
     ports:
-      - "8001:8000"
+      - "127.0.0.1:8001:8000"
+    volumes:
+      - model_cache:/root/.cache/huggingface
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  retriever_service:
+    build: ./services/retriever_service
+    environment: &retriever_env
+      REDIS_HOST: redis
+      QDRANT_HOST: qdrant
+      QDRANT_COLLECTION: rag_collection
+      SCORE_THRESHOLD: ${SCORE_THRESHOLD:-0.3}
+      ENCODER_URL: http://encoder_service:8000
+      CORPUS_PATH: /data/corpus.txt
     depends_on:
       redis:
         condition: service_healthy
@@ -134,39 +127,65 @@ services:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8000/live || exit 1"]
-      interval: 20s
-      timeout: 10s
+      test: ["CMD", "python", "-c", "import os, time; assert time.time() - os.path.getmtime('/tmp/heartbeat') < 30"]
+      interval: 15s
+      timeout: 5s
       retries: 3
-      start_period: 30s
+      start_period: 20s
 
-  retriever_service:
-    build:
-      context: ./services/retriever_service
-      dockerfile: Dockerfile
+  # One-shot job: loads data/corpus.txt into Qdrant if it changed, then exits.
+  # Retried if it fails (e.g. the encoder couldn't download its model yet).
+  ingest:
+    build: ./services/retriever_service
+    command: ["python", "/utils/ingestion.py"]
+    restart: on-failure:5
     environment:
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - QDRANT_HOST=qdrant
-      - QDRANT_PORT=6333
-      - API_PORT=8000
+      <<: *retriever_env
+      INGEST_FORCE: ${INGEST_FORCE:-}
+    volumes:
+      - ./data:/data:ro,z  # z: lets SELinux hosts (Fedora, RHEL) read the files
+      - ./utils:/utils:ro,z
     depends_on:
-      redis:
+      encoder_service:
         condition: service_healthy
       qdrant:
         condition: service_healthy
-    restart: unless-stopped
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.17.0
     volumes:
-      - ./rag-optimizer/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./rag-optimizer/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,z
     ports:
-      - "9090:9090"
-    command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      - api_gateway
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9090/-/healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # Optional: docker compose --profile ui up -d
+  streamlit:
+    build: ./rag-optimizer/streamlit_app
+    profiles: [ui]
+    environment:
+      API_GATEWAY_URL: http://api_gateway:8000
+    ports:
+      - "127.0.0.1:8501:8501"
+    depends_on:
+      - api_gateway
+
+  # Optional: docker compose --profile loadtest up -d
+  locust:
+    build: ./rag-optimizer/locust
+    profiles: [loadtest]
+    command: ["locust", "-f", "locustfile.py", "--host", "http://api_gateway:8000"]
+    ports:
+      - "127.0.0.1:8089:8089"
     depends_on:
       - api_gateway
 
 volumes:
   qdrant_storage:
+  model_cache:
