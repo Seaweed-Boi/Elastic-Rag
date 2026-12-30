@@ -5,3 +5,12 @@ scrape_configs:
   - job_name: api_gateway
     static_configs:
       - targets: ["api_gateway:8000"]
+  - job_name: encoder
+    static_configs:
+      - targets: ["encoder_service:8000"]
+  - job_name: retriever
+    static_configs:
+      - targets: ["retriever_service:9100"]
+  - job_name: llm_generator
+    static_configs:
+      - targets: ["llm_generator_1:9100", "llm_generator_2:9100"]

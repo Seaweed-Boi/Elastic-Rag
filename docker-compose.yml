@@ -5,6 +5,7 @@ x-llm-env: &llm_env
   LLM_API_BASE: ${LLM_API_BASE:-}
   LLM_API_KEY: ${LLM_API_KEY:-}
   LLM_MODEL: ${LLM_MODEL:-}
+  LLM_CONCURRENCY: ${LLM_CONCURRENCY:-4}  # jobs each worker runs at once
 
 x-llm-generator: &llm_generator
   build: ./services/llm_generator
@@ -96,6 +97,7 @@ services:
       REDIS_HOST: redis
       EMBEDDING_MODEL: all-MiniLM-L6-v2
       EMBEDDING_DEVICE: cpu
+      ENCODER_BATCH_SIZE: ${ENCODER_BATCH_SIZE:-32}
     ports:
       - "127.0.0.1:8001:8000"
     volumes:
@@ -118,6 +120,7 @@ services:
       QDRANT_HOST: qdrant
       QDRANT_COLLECTION: rag_collection
       SCORE_THRESHOLD: ${SCORE_THRESHOLD:-0.3}
+      RETRIEVER_CONCURRENCY: ${RETRIEVER_CONCURRENCY:-4}
       ENCODER_URL: http://encoder_service:8000
       CORPUS_PATH: /data/corpus.txt
     depends_on:
