@@ -33,6 +33,12 @@ timeout, and every stage drops jobs past it, so no work is spent on requests nob
 waiting for. If the LLM worker the gateway picked stops sending heartbeats, the
 retriever hands the job to another live worker.
 
+Each stage works on many jobs at once. Every LLM worker runs `LLM_CONCURRENCY` jobs in
+parallel and the retriever `RETRIEVER_CONCURRENCY`. The encoder embeds everything
+waiting in its queue, up to `ENCODER_BATCH_SIZE` queries, in one batch. Results go to a
+reply list named in each job, where one background task in the gateway hands them to
+the waiting requests, so waiting costs no polling and no Redis connection per request.
+
 ## 🛠️ Prerequisites
 
 - Docker & Docker Compose
@@ -171,6 +177,27 @@ histogram_quantile(0.95, rate(api_gateway_query_latency_seconds_bucket[30s]))
 rate(api_gateway_query_latency_seconds_sum[30s]) / rate(api_gateway_query_latency_seconds_count[30s])
 ```
 
+**Finding the bottleneck.** Every stage (`encoder`, `retriever`, `llm`) reports the same
+metrics, so you can see where the time goes:
+
+```promql
+# Jobs per second by stage and outcome (done, failed, expired)
+sum by (stage, outcome) (rate(rag_stage_jobs_total[30s]))
+
+# Average time a job waited before each stage picked it up. The stage where this
+# jumps is the bottleneck: give it more concurrency or more replicas.
+sum by (stage) (rate(rag_job_age_at_pickup_seconds_sum[30s]))
+  / sum by (stage) (rate(rag_job_age_at_pickup_seconds_count[30s]))
+
+# Average time spent on one job (for the encoder: on one batch)
+sum by (stage) (rate(rag_stage_duration_seconds_sum[30s]))
+  / sum by (stage) (rate(rag_stage_duration_seconds_count[30s]))
+
+# Jobs waiting in each queue, and the encoder's average batch size
+rag_queue_length
+rate(rag_encoder_batch_size_sum[30s]) / rate(rag_encoder_batch_size_count[30s])
+```
+
 ### Load Testing with Locust
 
 **1. Start Locust:**
@@ -203,6 +230,9 @@ Set these in `.env` (see `.env.example`):
 | `LLM_MODEL` | empty | Model name |
 | `SCORE_THRESHOLD` | `0.3` | Minimum similarity for a chunk to be used |
 | `INGEST_FORCE` | empty | Set to `1` to reload the corpus even if it hasn't changed |
+| `LLM_CONCURRENCY` | `4` | Jobs each LLM worker runs at once. Raise it as far as your LLM API's rate limit allows |
+| `RETRIEVER_CONCURRENCY` | `4` | Jobs the retriever runs at once |
+| `ENCODER_BATCH_SIZE` | `32` | Most queries the encoder embeds in one batch |
 
 ### Scaling Workers
 

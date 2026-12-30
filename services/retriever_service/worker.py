@@ -1,12 +1,17 @@
-"""Retriever: finds relevant chunks in Qdrant and builds the LLM prompt."""
+"""Retriever: finds relevant chunks in Qdrant and builds the LLM prompt.
+
+Runs RETRIEVER_CONCURRENCY jobs at once, since each one mostly waits on Qdrant.
+"""
 import json
 import os
 import socket
+import threading
 import time
 from pathlib import Path
 
 import redis
 from dotenv import load_dotenv
+from prometheus_client import Counter, Histogram, start_http_server
 from qdrant_client import QdrantClient
 
 load_dotenv()
@@ -18,6 +23,8 @@ QDRANT_PORT = int(os.getenv("QDRANT_PORT", "6333"))
 QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "rag_collection")
 K_HITS = int(os.getenv("K_HITS", "3"))
 SCORE_THRESHOLD = float(os.getenv("SCORE_THRESHOLD", "0.3"))
+CONCURRENCY = int(os.getenv("RETRIEVER_CONCURRENCY", "4"))
+METRICS_PORT = int(os.getenv("METRICS_PORT", "9100"))
 
 QUEUE_IN = "job:retriever_in"
 # Jobs being worked on stay here until done, so a crash doesn't lose them
@@ -27,6 +34,27 @@ ALIVE_PREFIX = "llm:alive"
 BLOCK_SECONDS = 5
 RESULT_TTL = 300
 HEARTBEAT_FILE = Path("/tmp/heartbeat")  # checked by the Compose health check
+STAGE = "retriever"
+
+jobs_total = Counter("rag_stage_jobs_total", "Jobs handled", ["stage", "outcome"])
+duration = Histogram(
+    "rag_stage_duration_seconds", "Time spent on one job", ["stage"],
+    buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5],
+)
+age_at_pickup = Histogram(
+    "rag_job_age_at_pickup_seconds", "Time since the gateway accepted the job", ["stage"],
+    buckets=[0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
+)
+
+
+def publish_result(r: redis.Redis, job: dict, result: dict) -> None:
+    """Push the result to the reply list of the gateway waiting for it."""
+    key = job.get("reply_to")
+    if not key:
+        return
+    message = json.dumps({"job_id": job["job_id"], **result})
+    # The expiry cleans up after a gateway that went away
+    r.pipeline().rpush(key, message).expire(key, RESULT_TTL).execute()
 
 
 def expired(job: dict) -> bool:
@@ -83,9 +111,13 @@ def pick_live_replica(r: redis.Redis, chosen: int) -> int:
 def handle_job(r: redis.Redis, qdrant: QdrantClient, raw: str) -> None:
     job = json.loads(raw)
     job_id = job["job_id"]
+    if "created_at" in job:
+        age_at_pickup.labels(STAGE).observe(time.time() - job["created_at"])
     if expired(job):
         print(f"[{job_id}] Dropped: past its deadline")
+        jobs_total.labels(STAGE, "expired").inc()
         return
+    start = time.monotonic()
     try:
         documents = retrieve(qdrant, job["vector"])
         print(f"[{job_id}] Found {len(documents)} chunks")
@@ -96,13 +128,18 @@ def handle_job(r: redis.Redis, qdrant: QdrantClient, raw: str) -> None:
             "retrieved_docs": documents,
             "replica_index": replica,
             "deadline": job.get("deadline"),
+            "created_at": job.get("created_at"),
+            "reply_to": job.get("reply_to"),
         }
         # Each LLM worker has its own queue
         r.rpush(f"{LLM_QUEUE_PREFIX}:{replica}", json.dumps(output))
+        jobs_total.labels(STAGE, "done").inc()
     except Exception as exc:
         print(f"[{job_id}] Retrieval failed: {exc}")
-        error = json.dumps({"job_id": job_id, "error": f"Retrieval failed: {exc}"})
-        r.set(f"job:completion:{job_id}", error, ex=RESULT_TTL)
+        publish_result(r, job, {"error": f"Retrieval failed: {exc}"})
+        jobs_total.labels(STAGE, "failed").inc()
+    finally:
+        duration.labels(STAGE).observe(time.monotonic() - start)
 
 
 def recover(r: redis.Redis) -> None:
@@ -111,28 +148,49 @@ def recover(r: redis.Redis) -> None:
         pass
 
 
-def main() -> None:
+def connect() -> redis.Redis:
     # The socket timeout must be longer than the blocking pop, or idle waits raise errors
-    r = redis.Redis(
+    return redis.Redis(
         host=REDIS_HOST, port=REDIS_PORT, decode_responses=True, socket_timeout=BLOCK_SECONDS + 10
     )
+
+
+def work_loop() -> None:
+    r = connect()
     qdrant = QdrantClient(host=QDRANT_HOST, port=QDRANT_PORT)
-    print(f"Retriever listening on {QUEUE_IN}")
     while True:
         try:
-            recover(r)
-            while True:
-                raw = r.blmove(QUEUE_IN, PROCESSING, BLOCK_SECONDS, "LEFT", "RIGHT")
-                HEARTBEAT_FILE.touch()
-                if raw:
-                    try:
-                        handle_job(r, qdrant, raw)
-                    finally:
-                        # Only a crash leaves the job here; an exception must not loop it
-                        r.lrem(PROCESSING, 1, raw)
+            raw = r.blmove(QUEUE_IN, PROCESSING, BLOCK_SECONDS, "LEFT", "RIGHT")
+            HEARTBEAT_FILE.touch()
+            if raw:
+                try:
+                    handle_job(r, qdrant, raw)
+                finally:
+                    # Only a crash leaves the job here; an exception must not loop it
+                    r.lrem(PROCESSING, 1, raw)
         except Exception as exc:
             print(f"Retriever worker error: {exc}")
             time.sleep(2)
+
+
+def main() -> None:
+    start_http_server(METRICS_PORT)
+    r = connect()
+    # Recover once, before any thread takes jobs: later, the processing list also holds
+    # jobs other threads are working on
+    while True:
+        try:
+            recover(r)
+            break
+        except redis.RedisError as exc:
+            print(f"Waiting for Redis: {exc}")
+            time.sleep(2)
+    threads = [threading.Thread(target=work_loop, daemon=True) for _ in range(CONCURRENCY)]
+    for thread in threads:
+        thread.start()
+    print(f"Retriever listening on {QUEUE_IN} with {CONCURRENCY} threads")
+    for thread in threads:
+        thread.join()
 
 
 if __name__ == "__main__":

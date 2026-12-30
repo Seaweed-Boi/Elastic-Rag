@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from prometheus_client import REGISTRY
 
 ROOT = Path(__file__).parent.parent
 
@@ -14,6 +15,9 @@ def load(monkeypatch):
     def _load(folder: str, module: str):
         for name in ("app", "health", "worker", "llm_client", "ingestion"):
             monkeypatch.delitem(sys.modules, name, raising=False)
+        # Every service defines its metrics at import time
+        for collector in list(REGISTRY._collector_to_names):
+            REGISTRY.unregister(collector)
         monkeypatch.syspath_prepend(str(ROOT / folder))
         return importlib.import_module(module)
 
