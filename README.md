@@ -160,6 +160,9 @@ print(response.json())
 docker compose --profile ui up -d   # http://localhost:8501
 ```
 
+Each answer shows the passages it was based on (under **Sources**), its latency and the
+LLM worker that answered. The sidebar shows whether the gateway is ready.
+
 ## 📊 Monitoring & Testing
 
 ### Unit Tests
