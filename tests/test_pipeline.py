@@ -442,3 +442,105 @@ def test_ingestion_failure_keeps_serving_old_data(load):
     with pytest.raises(RuntimeError):
         ingestion.ingest(qdrant, ["first", "second"], broken)
     assert served(qdrant, ingestion.COLLECTION) == ["old"]
+
+
+class Running:
+    """Stands in for a background task that is still running."""
+
+    def done(self):
+        return False
+
+
+def down_redis():
+    server = fakeredis.FakeServer()
+    server.connected = False
+    return fakeredis.FakeAsyncRedis(server=server)
+
+
+def failing(response):
+    return {name for name, check in response.json()["checks"].items() if check["status"] != "ok"}
+
+
+def test_gateway_is_ready_once_its_reply_listener_runs(gateway):
+    assert failing(TestClient(gateway.app).get("/ready")) == {"reply_listener"}
+    with TestClient(gateway.app) as client:  # runs the lifespan, which starts the listener
+        response = client.get("/ready")
+    assert (response.status_code, response.json()["status"]) == (200, "ok")
+
+
+def test_gateway_is_not_ready_without_redis(gateway, monkeypatch):
+    monkeypatch.setattr(gateway, "redis_client", down_redis())
+    monkeypatch.setattr(gateway, "listener", Running())
+    response = TestClient(gateway.app).get("/ready")
+    assert (response.status_code, failing(response)) == (503, {"redis"})
+
+
+def test_encoder_is_ready_only_once_the_model_has_loaded(load, monkeypatch):
+    encoder = load("services/encoder_service", "app")
+    monkeypatch.setattr(encoder, "ready_client", fakeredis.FakeAsyncRedis())
+    monkeypatch.setattr(encoder, "worker", Running())
+    client = TestClient(encoder.app)
+
+    response = client.get("/ready")
+    assert response.status_code == 503
+    assert response.json()["checks"]["model"]["status"] == "loading"
+
+    monkeypatch.setattr(encoder, "_model_error", "no network")
+    assert client.get("/ready").json()["checks"]["model"]["error"] == "no network"
+
+    monkeypatch.setattr(encoder, "_model", object())
+    assert client.get("/ready").status_code == 200
+
+    monkeypatch.setattr(encoder, "ready_client", down_redis())
+    assert failing(client.get("/ready")) == {"redis"}
+
+
+def test_encoder_retries_loading_the_model(load, monkeypatch):
+    encoder = load("services/encoder_service", "app")
+    monkeypatch.setattr(encoder, "MODEL_RETRY_SECONDS", 0)
+    attempts = []
+
+    def get_model():
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise OSError("no network")
+
+    monkeypatch.setattr(encoder, "get_model", get_model)
+    asyncio.run(encoder.load_model())
+    assert len(attempts) == 3 and encoder._model_error is None
+
+
+def test_llm_generator_is_ready_while_its_worker_sends_heartbeats(load, monkeypatch):
+    import httpx
+
+    app = load("services/llm_generator", "app")
+    redis_client = fakeredis.FakeAsyncRedis()
+    monkeypatch.setattr(app, "redis_client", redis_client)
+    mock_up = True
+
+    def mock_llm(request):
+        assert request.url.path == "/live"
+        return httpx.Response(200 if mock_up else 500)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        app.httpx, "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(mock_llm), **kwargs),
+    )
+    client = TestClient(app.app)
+    assert failing(client.get("/ready")) == {"queue_worker"}
+
+    asyncio.run(redis_client.set(f"llm:alive:{app.REPLICA_INDEX}", 1))
+    assert client.get("/ready").status_code == 200
+
+    mock_up = False
+    assert failing(client.get("/ready")) == {"mock_llm"}
+
+    # With a real LLM API configured, the mock isn't checked (and the API isn't called)
+    monkeypatch.setattr(app.llm_client, "API_BASE", "https://llm.example/v1")
+    response = client.get("/ready")
+    assert response.status_code == 200 and "mock_llm" not in response.json()["checks"]
+
+
+def test_mock_llm_is_always_ready(load):
+    assert TestClient(load("services/mock_llm", "app").app).get("/ready").status_code == 200

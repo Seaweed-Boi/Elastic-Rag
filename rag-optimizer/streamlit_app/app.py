@@ -1,148 +1,109 @@
-import html
+"""Chat UI for the RAG pipeline: asks the API gateway and shows each answer with its sources."""
 import os
-import time
 
 import requests
 import streamlit as st
 
-# Configuration
 API_GATEWAY_URL = os.getenv("API_GATEWAY_URL", "http://localhost:8000")
+QUERY_TIMEOUT = 65  # a little longer than the gateway's own 60 s limit
 
-st.set_page_config(page_title="RAG Optimizer Chatbot", layout="wide")
+st.set_page_config(page_title="RAG Chat", page_icon="💬")
 
-# --- Sidebar ---
+
+def backend_status() -> tuple[bool, str]:
+    """Whether the gateway can take queries, from its /ready check."""
+    try:
+        response = requests.get(f"{API_GATEWAY_URL}/ready", timeout=3)
+    except requests.RequestException:
+        return False, f"Cannot reach {API_GATEWAY_URL}"
+    if response.ok:
+        return True, "Ready"
+    try:
+        checks = response.json().get("checks", {})
+        down = [name for name, check in checks.items() if check.get("status") != "ok"]
+    except ValueError:
+        down = []
+    return False, f"Not ready: {', '.join(down)}" if down else f"HTTP {response.status_code}"
+
+
+def error_text(response: requests.Response) -> str:
+    """The gateway's error message (FastAPI's "detail"), or the raw body."""
+    try:
+        detail = response.json().get("detail")
+    except ValueError:
+        detail = None
+    if isinstance(detail, list):  # validation errors
+        detail = "; ".join(item.get("msg", str(item)) for item in detail)
+    return f"{response.status_code}: {detail or response.text[:300]}"
+
+
+def ask(query: str) -> dict:
+    """One chat message for the answer, or for what went wrong."""
+    try:
+        response = requests.post(
+            f"{API_GATEWAY_URL}/query", json={"query": query}, timeout=QUERY_TIMEOUT
+        )
+    except requests.Timeout:
+        return {"role": "assistant", "error": "The request timed out. The backend may be overloaded."}
+    except requests.ConnectionError:
+        return {
+            "role": "assistant",
+            "error": f"Cannot reach the backend at {API_GATEWAY_URL}. Is Docker Compose running?",
+        }
+    if not response.ok:
+        return {"role": "assistant", "error": f"The backend returned {error_text(response)}"}
+    data = response.json()
+    return {
+        "role": "assistant",
+        "content": data.get("answer", ""),
+        "sources": data.get("retrieved_docs", []),
+        "latency_ms": data.get("latency_ms"),
+        "replica": data.get("selected_replica"),
+    }
+
+
+def show(message: dict) -> None:
+    with st.chat_message(message["role"]):
+        if message.get("error"):
+            st.error(message["error"])
+            return
+        # Markdown never renders raw HTML here (no unsafe_allow_html), so answers and
+        # documents can't inject any into the page
+        st.markdown(message["content"])
+        if message["role"] != "assistant":
+            return
+        sources = message.get("sources") or []
+        if sources:
+            with st.expander(f"Sources ({len(sources)})"):
+                for number, source in enumerate(sources, 1):
+                    st.caption(f"Passage {number}")
+                    st.markdown(source)
+        else:
+            st.caption("No matching passages were found in the documents.")
+        if message.get("latency_ms") is not None:
+            st.caption(f"{message['latency_ms']:.0f} ms · answered by {message['replica']}")
+
+
 with st.sidebar:
-    st.title("📊 RAG Optimizer Dashboard")
-    st.markdown("Monitor and interact with your optimized RAG system.")
-    st.divider()
-    st.markdown("**Chat Mode:** Text inputs")
-    st.markdown(f"**Backend:** {API_GATEWAY_URL}")
-    
-    # Add controls
-    if st.button("Clear Chat History"):
-        st.session_state.chat_history = []
+    st.title("RAG Chat")
+    ready, status = backend_status()
+    (st.success if ready else st.warning)(f"Backend: {status}")
+    st.caption(API_GATEWAY_URL)
+    if st.button("Clear chat"):
+        st.session_state.messages = []
         st.rerun()
 
-# --- Main Chat Interface ---
-st.markdown(
-    """
-    <style>
-    .chat-container {
-        max-width: 800px;
-        margin: auto;
-        padding: 1.5rem;
-        border-radius: 12px;
-        background-color: #f9fafb;
-        box-shadow: 0 0 15px rgba(0,0,0,0.05);
-    }
-    .user-msg {
-        background-color: #DCF8C6;
-        padding: 10px 15px;
-        border-radius: 15px;
-        margin-bottom: 10px;
-        width: fit-content;
-        max-width: 80%;
-        margin-left: auto;
-    }
-    .bot-msg {
-        background-color: #E8E8E8;
-        padding: 10px 15px;
-        border-radius: 15px;
-        margin-bottom: 10px;
-        width: fit-content;
-        max-width: 80%;
-    }
-    .metadata {
-        font-size: 0.75rem;
-        color: #666;
-        margin-top: 4px;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+if "messages" not in st.session_state:
+    st.session_state.messages = []
 
-st.title("💬 RAG Optimizer Chatbot")
+for message in st.session_state.messages:
+    show(message)
 
-if "chat_history" not in st.session_state:
-    st.session_state.chat_history = []
-
-# Input form
-with st.form(key="chat_form", clear_on_submit=True):
-    col1, col2 = st.columns([8, 1])
-    with col1:
-        user_input = st.text_input(
-            "Type your message...",
-            placeholder="Ask me anything about RAG optimization...",
-            label_visibility="collapsed",
-        )
-    with col2:
-        submitted = st.form_submit_button("➤", use_container_width=True)
-
-if submitted and user_input:
-    # Add user message to history
-    st.session_state.chat_history.append({"role": "user", "content": user_input})
-    
-    # Call backend API
-    with st.spinner("🤖 Thinking..."):
-        try:
-            start_time = time.time()
-            response = requests.post(
-                f"{API_GATEWAY_URL}/query",
-                json={"query": user_input},
-                timeout=65
-            )
-            end_time = time.time()
-            
-            if response.status_code == 200:
-                data = response.json()
-                bot_response = data.get("answer", "No response received")
-                job_id = data.get("job_id", "")
-                latency_ms = data.get("latency_ms", (end_time - start_time) * 1000)
-                selected_replica = data.get("selected_replica", "unknown")
-                
-                st.session_state.chat_history.append({
-                    "role": "bot",
-                    "content": bot_response,
-                    "job_id": job_id,
-                    "latency_ms": latency_ms,
-                    "replica": selected_replica
-                })
-            else:
-                error_msg = f"API Error: {response.status_code} - {response.text}"
-                st.session_state.chat_history.append({
-                    "role": "bot",
-                    "content": f"❌ {error_msg}"
-                })
-        except requests.exceptions.Timeout:
-            st.session_state.chat_history.append({
-                "role": "bot",
-                "content": "❌ Request timed out. The backend may be overloaded."
-            })
-        except requests.exceptions.ConnectionError:
-            st.session_state.chat_history.append({
-                "role": "bot",
-                "content": f"❌ Cannot reach backend at {API_GATEWAY_URL}. Is Docker Compose running?"
-            })
-        except Exception as e:
-            st.session_state.chat_history.append({
-                "role": "bot",
-                "content": f"❌ Error: {str(e)}"
-            })
-
-# Display chat messages
-st.markdown('<div class="chat-container">', unsafe_allow_html=True)
-for msg in st.session_state.chat_history:
-    if msg["role"] == "user":
-        st.markdown(f'<div class="user-msg">{html.escape(msg["content"])}</div>', unsafe_allow_html=True)
-    else:
-        content = html.escape(msg["content"])
-        st.markdown(f'<div class="bot-msg">{content}', unsafe_allow_html=True)
-        if "latency_ms" in msg:
-            st.markdown(
-                f'<div class="metadata">⏱️ {msg["latency_ms"]:.0f}ms | 🎯 {msg["replica"]}</div>',
-                unsafe_allow_html=True
-            )
-        st.markdown('</div>', unsafe_allow_html=True)
-st.markdown('</div>', unsafe_allow_html=True)
-
+if query := st.chat_input("Ask a question about your documents"):
+    question = {"role": "user", "content": query}
+    st.session_state.messages.append(question)
+    show(question)
+    with st.spinner("Thinking..."):
+        answer = ask(query)
+    st.session_state.messages.append(answer)
+    show(answer)

@@ -16,12 +16,15 @@ x-llm-generator: &llm_generator
       condition: service_healthy
   restart: unless-stopped
   healthcheck:
-    test: ["CMD", "curl", "-fsS", "http://localhost:8000/live"]
+    test: ["CMD", "curl", "-fsS", "http://localhost:8000/ready"]
     interval: 15s
     timeout: 5s
     retries: 3
     start_period: 20s
 
+# Health checks use /ready: a service is healthy once it can do its job, not just when
+# its process is up. See README, "Health checks".
+#
 # Every port is published on 127.0.0.1 only: nothing here has authentication, and
 # Docker's port rules bypass the host firewall. To reach a service from another
 # machine, drop the "127.0.0.1:" prefix on purpose.
@@ -85,7 +88,7 @@ services:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8000/live"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/ready"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -107,11 +110,12 @@ services:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8000/live"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/ready"]
       interval: 15s
       timeout: 5s
       retries: 3
-      start_period: 30s
+      # Ready once the model has loaded; the first start downloads it (about 90 MB)
+      start_period: 600s
 
   retriever_service:
     build: ./services/retriever_service
@@ -137,7 +141,7 @@ services:
       start_period: 20s
 
   # One-shot job: loads data/corpus.txt into Qdrant if it changed, then exits.
-  # Retried if it fails (e.g. the encoder couldn't download its model yet).
+  # Starts once the encoder has loaded its model; retried if it still fails.
   ingest:
     build: ./services/retriever_service
     command: ["python", "/utils/ingestion.py"]

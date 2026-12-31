@@ -82,6 +82,26 @@ docker compose ps
 
 All services should show status `Up` and `healthy`. `ingest` should have exited with code 0 (`docker compose ps -a`).
 
+#### Health checks
+Each HTTP service has two endpoints. `/live` only says the process is up. `/ready` says
+it can do its job right now, and lists what it checked. It answers `200` when every check
+passes, `503` otherwise:
+
+| Service | `/ready` checks |
+|---------|-----------------|
+| API gateway (`:8000`) | Redis answers; the task that delivers results is running |
+| Encoder (`:8001`) | Redis answers; the embedding model has loaded; the queue worker is running |
+| LLM workers | This replica's worker is sending heartbeats; the mock LLM is up (a real LLM API isn't called, to avoid spending tokens) |
+
+```bash
+curl localhost:8000/ready
+# {"status":"ok","service":"api_gateway","checks":{"redis":{"status":"ok"},"reply_listener":{"status":"ok"}}}
+```
+
+Compose uses `/ready` for its health checks, so a service shows as `healthy` only once it
+can work. The encoder is allowed up to 10 minutes on the first start, to download its
+model; ingestion waits for it.
+
 ### 4. Use Your Own Documents
 The repo includes a small sample corpus. Replace `data/corpus.txt` with your own text
 (paragraphs separated by blank lines), then reload it:
@@ -139,6 +159,9 @@ print(response.json())
 ```bash
 docker compose --profile ui up -d   # http://localhost:8501
 ```
+
+Each answer shows the passages it was based on (under **Sources**), its latency and the
+LLM worker that answered. The sidebar shows whether the gateway is ready.
 
 ## 📊 Monitoring & Testing
 
@@ -290,6 +313,14 @@ docker compose logs -f [service_name]
 # Rebuild containers
 docker compose down
 docker compose up -d --build
+```
+
+### A Service Stays `unhealthy`
+```bash
+# Its /ready response says which check fails
+curl localhost:8000/ready   # gateway
+curl localhost:8001/ready   # encoder
+docker compose exec llm_generator_1 curl -s localhost:8000/ready
 ```
 
 ### Redis Connection Issues

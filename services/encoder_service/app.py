@@ -18,7 +18,7 @@ from fastapi.responses import Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from pydantic import BaseModel
 
-from health import router as health_router
+from health import ready_response, router as health_router
 
 load_dotenv()
 MODEL_NAME = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
@@ -31,6 +31,8 @@ QUEUE_OUT = "job:retriever_in"
 PROCESSING = f"{QUEUE_IN}:processing:{os.getenv('WORKER_ID') or socket.gethostname()}"
 BATCH_SIZE = int(os.getenv("ENCODER_BATCH_SIZE", "32"))
 BLOCK_SECONDS = 5
+MODEL_RETRY_SECONDS = 10
+READY_TIMEOUT = 2
 RESULT_TTL = 300
 STAGE = "encoder"
 
@@ -49,6 +51,13 @@ batch_size = Histogram(
 
 _model = None
 _model_lock = threading.Lock()
+_model_error: str | None = None  # why the last load failed, for /ready
+worker: asyncio.Task | None = None
+# For /ready; the worker has its own connection, which spends most of its time blocked
+ready_client = redis.Redis(
+    host=REDIS_HOST, port=REDIS_PORT, socket_connect_timeout=READY_TIMEOUT,
+    socket_timeout=READY_TIMEOUT,
+)
 
 
 def get_model():
@@ -137,16 +146,26 @@ async def take_batch(client) -> list[str]:
     return batch
 
 
+async def load_model() -> None:
+    """Load the model at startup, retrying until it works (e.g. once the network is back)."""
+    global _model_error
+    while True:
+        try:
+            await asyncio.to_thread(get_model)
+            _model_error = None
+            print("Encoder model loaded")
+            return
+        except Exception as exc:
+            _model_error = str(exc)
+            print(f"Could not load the model, retrying in {MODEL_RETRY_SECONDS}s: {exc}")
+            await asyncio.sleep(MODEL_RETRY_SECONDS)
+
+
 async def worker_loop() -> None:
     # The socket timeout must be longer than the blocking pop, or idle waits raise errors
     client = redis.Redis(
         host=REDIS_HOST, port=REDIS_PORT, decode_responses=True, socket_timeout=BLOCK_SECONDS + 10
     )
-    try:
-        await asyncio.to_thread(get_model)
-        print("Encoder model loaded")
-    except Exception as exc:
-        print(f"Could not load the model yet, will retry on the next job: {exc}")
     while True:
         try:
             # Put back jobs a previous run of this worker took but didn't finish
@@ -170,13 +189,37 @@ async def worker_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    task = asyncio.create_task(worker_loop())
+    global worker
+    loader = asyncio.create_task(load_model())
+    worker = asyncio.create_task(worker_loop())
     yield
-    task.cancel()
+    loader.cancel()
+    worker.cancel()
 
 
 app = FastAPI(title="Encoder Service", lifespan=lifespan)
 app.include_router(health_router)
+
+
+@app.get("/ready")
+async def ready():
+    checks = {}
+    try:
+        # A time limit for the whole check: the client retries a failed connection
+        await asyncio.wait_for(ready_client.ping(), READY_TIMEOUT)
+        checks["redis"] = {"status": "ok"}
+    except Exception as exc:
+        checks["redis"] = {"status": "down", "error": str(exc) or "no answer in time"}
+    # Only reports on the model: loading it here would block for as long as the download
+    if _model is not None:
+        checks["model"] = {"status": "ok", "name": MODEL_NAME}
+    elif _model_error:
+        checks["model"] = {"status": "down", "name": MODEL_NAME, "error": _model_error}
+    else:
+        checks["model"] = {"status": "loading", "name": MODEL_NAME}
+    running = worker is not None and not worker.done()
+    checks["queue_worker"] = {"status": "ok" if running else "down"}
+    return ready_response(checks)
 
 
 @app.get("/metrics")
