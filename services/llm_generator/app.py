@@ -1,14 +1,26 @@
 """HTTP side of the LLM generator: health checks and a direct /generate endpoint."""
+import asyncio
+import os
 import time
 
+import httpx
+import redis.asyncio as redis
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 load_dotenv()
 
-from health import router as health_router  # noqa: E402
-from llm_client import LLMError, generate  # noqa: E402  (reads its settings at import time)
+from health import ready_response, router as health_router  # noqa: E402
+import llm_client  # noqa: E402  (reads its settings at import time)
+from llm_client import LLMError, generate  # noqa: E402
+
+REPLICA_INDEX = int(os.getenv("REPLICA_INDEX", "0"))
+READY_TIMEOUT = 2
+redis_client = redis.Redis(
+    host=os.getenv("REDIS_HOST", "redis"), port=int(os.getenv("REDIS_PORT", "6379")),
+    socket_connect_timeout=READY_TIMEOUT, socket_timeout=READY_TIMEOUT,
+)
 
 app = FastAPI(title="LLM Generator Service", version="1.1")
 app.include_router(health_router)
@@ -23,6 +35,33 @@ class GeneratorResponse(BaseModel):
     job_id: str
     answer: str
     latency_ms: float
+
+
+@app.get("/ready")
+async def ready():
+    checks = {}
+    # The queue worker runs in its own process and refreshes this key while it is up
+    try:
+        # A time limit for the whole check: the client retries a failed connection
+        beating = await asyncio.wait_for(
+            redis_client.exists(f"llm:alive:{REPLICA_INDEX}"), READY_TIMEOUT
+        )
+        checks["redis"] = {"status": "ok"}
+        checks["queue_worker"] = (
+            {"status": "ok"} if beating else {"status": "down", "error": "no heartbeat"}
+        )
+    except Exception as exc:
+        checks["redis"] = {"status": "down", "error": str(exc) or "no answer in time"}
+    # A real API isn't called here: health checks would spend tokens and rate limit
+    if not llm_client.API_BASE:
+        try:
+            async with httpx.AsyncClient(timeout=READY_TIMEOUT) as client:
+                response = await client.get(f"{llm_client.MOCK_URL}/live")
+            response.raise_for_status()
+            checks["mock_llm"] = {"status": "ok"}
+        except httpx.HTTPError as exc:
+            checks["mock_llm"] = {"status": "down", "error": str(exc) or type(exc).__name__}
+    return ready_response(checks)
 
 
 @app.post("/generate", response_model=GeneratorResponse)

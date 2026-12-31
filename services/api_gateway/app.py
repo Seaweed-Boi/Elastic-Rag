@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from redis.asyncio import BlockingConnectionPool, Redis
 from redis.exceptions import RedisError
 
-from health import router as health_router
+from health import ready_response, router as health_router
 
 load_dotenv()
 
@@ -34,6 +34,7 @@ QUEUES = [ENCODER_QUEUE, "job:retriever_in"] + [f"job:llm_in:{i}" for i in range
 REPLY_QUEUE = f"gateway:replies:{uuid.uuid4().hex}"
 REPLY_BLOCK_SECONDS = 5
 REDIS_MAX_CONNECTIONS = int(os.getenv("REDIS_MAX_CONNECTIONS", "100"))
+READY_TIMEOUT = 2
 
 # A burst of requests waits briefly for a free connection, instead of failing with
 # "Too many connections" as the default pool does once it hits its limit
@@ -50,6 +51,8 @@ pending: dict[str, asyncio.Future] = {}
 # crash) because the gateway runs as a single async process.
 in_flight = {index: 0 for index in range(LLM_REPLICAS)}
 
+# The task that hands results to waiting requests; without it every query times out
+listener: asyncio.Task | None = None
 
 
 def deliver(raw: str) -> None:
@@ -75,16 +78,17 @@ async def listen_for_replies() -> None:
             item = await client.blpop(REPLY_QUEUE, timeout=REPLY_BLOCK_SECONDS)
             if item:
                 deliver(item[1])
-        except RedisError as exc:
+        except Exception as exc:  # keep listening: one bad moment must not stop every reply
             print(f"Reply listener error: {exc}")
             await asyncio.sleep(1)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    task = asyncio.create_task(listen_for_replies())
+    global listener
+    listener = asyncio.create_task(listen_for_replies())
     yield
-    task.cancel()
+    listener.cancel()
 
 
 app = FastAPI(title="API Gateway", version="1.2", lifespan=lifespan)
@@ -175,6 +179,19 @@ async def run_job(text: str) -> FinalResponse:
         # The retriever may have rerouted the job if the chosen worker went down
         selected_replica=f"replica-{result.get('replica_index', replica) + 1}",
     )
+
+
+@app.get("/ready")
+async def ready():
+    checks = {}
+    try:
+        await asyncio.wait_for(redis_client.ping(), READY_TIMEOUT)
+        checks["redis"] = {"status": "ok"}
+    except (RedisError, asyncio.TimeoutError) as exc:
+        checks["redis"] = {"status": "down", "error": str(exc) or "no answer in time"}
+    running = listener is not None and not listener.done()
+    checks["reply_listener"] = {"status": "ok" if running else "down"}
+    return ready_response(checks)
 
 
 @app.get("/metrics")
