@@ -7,6 +7,10 @@ x-llm-env: &llm_env
   LLM_MODEL: ${LLM_MODEL:-}
   LLM_CONCURRENCY: ${LLM_CONCURRENCY:-4}  # jobs each worker runs at once
 
+# The reranker, used by both the encoder (which runs it) and the retriever (which calls it).
+# Set RERANK_MODEL= (empty) in .env to turn reranking off. See README, "Reranking".
+x-rerank-model: &rerank_model ${RERANK_MODEL-cross-encoder/ms-marco-TinyBERT-L2-v2}
+
 # Health checks use /ready: a service is healthy once it can do its job, not just when
 # its process is up. See README, "Health checks".
 #
@@ -110,6 +114,7 @@ services:
       EMBEDDING_MODEL: all-MiniLM-L6-v2
       EMBEDDING_DEVICE: cpu
       ENCODER_BATCH_SIZE: ${ENCODER_BATCH_SIZE:-32}
+      RERANK_MODEL: *rerank_model
     ports:
       - "127.0.0.1:8001:8000"
     volumes:
@@ -134,6 +139,10 @@ services:
       QDRANT_COLLECTION: rag_collection
       SCORE_THRESHOLD: ${SCORE_THRESHOLD:-0.3}
       RETRIEVER_CONCURRENCY: ${RETRIEVER_CONCURRENCY:-4}
+      ENCODER_URL: http://encoder_service:8000
+      RERANK_MODEL: *rerank_model
+      RERANK_CANDIDATES: ${RERANK_CANDIDATES:-10}
+      RERANK_THRESHOLD: ${RERANK_THRESHOLD:--5}
     depends_on:
       redis:
         condition: service_healthy

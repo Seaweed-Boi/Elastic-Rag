@@ -6,7 +6,9 @@
 
 It loads Wikipedia articles from SQuAD v1.1 (the dev set, downloaded once into
 eval/.cache) into a temporary Qdrant collection through the same chunking and loading code
-as the ingest job, searches it with the retriever's own code, and then deletes it.
+as the ingest job, searches it with the retriever's own code, and then deletes it. As in
+the pipeline, Qdrant's candidates are reranked by the encoder's reranker, unless
+--no-rerank is given.
 
 Two kinds of questions:
 - Answerable: about the loaded articles. A question is answered if a retrieved chunk comes
@@ -41,7 +43,8 @@ DATASET_SHA256 = "95aa6a52d5d6a735563366753ca50492a658031da74f301ac5238b03966972
 CACHE = Path(__file__).resolve().parent / ".cache" / "squad-dev-v1.1.json"
 ALIAS = "eval_retrieval"
 DEPTH = 10  # ranks looked at, for the metrics that go past the pipeline's K_HITS
-THRESHOLDS = "0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8"
+THRESHOLDS = "0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8"  # cosine similarity
+RERANK_THRESHOLDS = "-8,-6,-5,-4,-3,-2,0,2"  # the reranker's scores
 
 
 def load_dataset() -> list[dict]:
@@ -100,8 +103,9 @@ def rank_of_answer(question: dict, hits: list[dict]) -> int | None:
 
 def report(
     answerable: list[tuple[dict, list[dict]]], unanswerable: list[list[dict]], k: int,
-    thresholds: list[float],
+    thresholds: list[float], score: str = "score",
 ) -> dict:
+    """Print and return the metrics. Hits must be best first; `score` is the one thresholded."""
     ranks = [rank_of_answer(q, hits) for q, hits in answerable]
     n = len(ranks)
 
@@ -118,15 +122,16 @@ def report(
     print(f"  hit@1 {results['hit@1']:.1%}   hit@{k} {results[f'hit@{k}']:.1%}   "
           f"hit@{DEPTH} {results[f'hit@{DEPTH}']:.1%}   MRR@{DEPTH} {results[f'mrr@{DEPTH}']:.3f}")
 
-    print(f"\nWhat the pipeline passes to the LLM (top {k}, at or above the threshold):")
+    print(f"\nWhat the pipeline passes to the LLM (top {k}, with a {score} at or above the threshold):")
     print("  threshold   answer found   answerable, got nothing   unanswerable, got passages")
     for threshold in thresholds:
         found = empty = 0
         for (q, hits), rank in zip(answerable, ranks):
-            kept = [h for h in hits[:k] if h["score"] >= threshold]
-            found += rank is not None and rank <= len(kept)
+            # Keeping hits from the top down, as the retriever does
+            kept = [h for h in hits if h[score] >= threshold][:k]
+            found += any(answers(q, h) for h in kept)
             empty += not kept
-        fooled = sum(any(h["score"] >= threshold for h in hits[:k]) for hits in unanswerable)
+        fooled = sum(any(h[score] >= threshold for h in hits) for hits in unanswerable)
         row = {"threshold": threshold, "answer_found": found / n, "answerable_empty": empty / n,
                "unanswerable_with_passages": fooled / max(len(unanswerable), 1)}
         results["thresholds"].append(row)
@@ -177,8 +182,14 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--k", type=int, default=retriever.K_HITS, help="passages given to the LLM")
     parser.add_argument("--chunk-chars", type=int, default=documents.MAX_CHARS)
-    parser.add_argument("--thresholds", default=THRESHOLDS,
-                        help="SCORE_THRESHOLD values to compare, comma-separated")
+    parser.add_argument("--no-rerank", action="store_true", help="rank by similarity alone")
+    parser.add_argument("--rerank-model", help="the encoder's RERANK_MODEL (only reported)",
+                        default=retriever.RERANK_MODEL or "cross-encoder/ms-marco-TinyBERT-L2-v2")
+    parser.add_argument("--candidates", type=int, default=retriever.RERANK_CANDIDATES,
+                        help="chunks taken from Qdrant for the reranker")
+    parser.add_argument("--thresholds",
+                        help="thresholds to compare, comma-separated: RERANK_THRESHOLD values, "
+                             "or with --no-rerank SCORE_THRESHOLD values")
     parser.add_argument("--keep", action="store_true", help="keep the collection, to run again faster")
     parser.add_argument("--json", type=Path, help="also write the results to this file")
     args = parser.parse_args()
@@ -200,18 +211,31 @@ def main() -> None:
         questions = [q["question"] for q in answerable] + [q["question"] for q in unanswerable]
         vectors = asyncio.run(embed(questions, args.encoder_url))
         qdrant = QdrantClient(host=args.qdrant_host, port=args.qdrant_port)
-        retriever.QDRANT_COLLECTION, retriever.K_HITS, retriever.SCORE_THRESHOLD = ALIAS, DEPTH, -1.0
+        retriever.QDRANT_COLLECTION, retriever.ENCODER_URL = ALIAS, args.encoder_url
         start = time.monotonic()
-        results = [retriever.retrieve(qdrant, vector) for vector in vectors]
+        results = []
+        for question, vector in zip(questions, vectors):
+            if args.no_rerank:
+                results.append(retriever.search(qdrant, vector, DEPTH))
+            else:
+                # Every candidate, reranked: the thresholds are applied when reporting
+                results.append(retriever.rerank(question, retriever.search(qdrant, vector, args.candidates), 30))
         per_query_ms = (time.monotonic() - start) / len(vectors) * 1000
-        for hits in results:
-            hits.sort(key=lambda h: -h["score"])
+        if args.no_rerank:
+            print("\nRanked by similarity alone")
+        else:
+            print(f"\nReranked the top {args.candidates} with {args.rerank_model}")
+        score = "score" if args.no_rerank else "rerank_score"
+        thresholds = args.thresholds or (THRESHOLDS if args.no_rerank else RERANK_THRESHOLDS)
         summary = report(
             list(zip(answerable, results[:len(answerable)])), results[len(answerable):], args.k,
-            [float(t) for t in args.thresholds.split(",")],
+            [float(t) for t in thresholds.split(",")], score,
         )
-        summary.update(chunk_chars=args.chunk_chars, seed=args.seed, retrieval_ms=per_query_ms)
-        print(f"\nRetrieval took {per_query_ms:.1f} ms per question")
+        summary.update(
+            chunk_chars=args.chunk_chars, seed=args.seed, retrieval_ms=per_query_ms,
+            rerank=None if args.no_rerank else {"model": args.rerank_model, "candidates": args.candidates},
+        )
+        print(f"\nRetrieval took {per_query_ms:.1f} ms per question, one at a time")
         if args.json:
             args.json.write_text(json.dumps(summary, indent=2) + "\n")
     finally:

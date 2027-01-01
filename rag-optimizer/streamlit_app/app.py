@@ -114,10 +114,12 @@ def ask(query: str) -> dict:
 
 
 def source_label(number: int, source: dict) -> str:
-    """"Passage 1 · similarity 0.62 · corpus.txt, chunk 4", with whatever the gateway reported."""
+    """"Passage 1 · similarity 0.62 · relevance 5.3 · corpus.txt, chunk 4", as far as known."""
     parts = [f"Passage {number}"]
     if source.get("score") is not None:
         parts.append(f"similarity {source['score']:.2f}")
+    if source.get("rerank_score") is not None:
+        parts.append(f"relevance {source['rerank_score']:.1f}")
     origin = [source["document"]] if source.get("document") else []
     if source.get("chunk") is not None:
         origin.append(f"chunk {source['chunk']}")

@@ -2,6 +2,10 @@
 
 The worker embeds every query waiting in its queue, up to ENCODER_BATCH_SIZE, in one
 batch: much faster per query than one at a time, and it adds no wait when traffic is low.
+
+It also reranks passages for the retriever (/rerank) with a cross-encoder, RERANK_MODEL,
+which reads the question and each passage together and scores how well the passage
+answers it. Requests that arrive together are scored in one batch too.
 """
 import asyncio
 import json
@@ -30,6 +34,8 @@ QUEUE_OUT = "job:retriever_in"
 # Jobs being worked on stay here until done, so a crash doesn't lose them
 PROCESSING = f"{QUEUE_IN}:processing:{os.getenv('WORKER_ID') or socket.gethostname()}"
 BATCH_SIZE = int(os.getenv("ENCODER_BATCH_SIZE", "32"))
+RERANK_MODEL = os.getenv("RERANK_MODEL", "")  # empty: no reranker
+RERANK_BATCH = int(os.getenv("RERANK_BATCH_SIZE", "64"))  # most pairs scored at once
 BLOCK_SECONDS = 5
 MODEL_RETRY_SECONDS = 10
 READY_TIMEOUT = 2
@@ -48,11 +54,24 @@ age_at_pickup = Histogram(
 batch_size = Histogram(
     "rag_encoder_batch_size", "Queries embedded together", buckets=[1, 2, 4, 8, 16, 32, 64],
 )
+rerank_batch_size = Histogram(
+    "rag_rerank_batch_size", "Question and passage pairs scored together",
+    buckets=[1, 5, 10, 20, 40, 64, 128],
+)
+rerank_duration = Histogram(
+    "rag_rerank_batch_seconds", "Time to score one batch of pairs",
+    buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1],
+)
 
 _model = None
 _model_lock = threading.Lock()
 _model_error: str | None = None  # why the last load failed, for /ready
+_reranker = None
+_reranker_error: str | None = None
 worker: asyncio.Task | None = None
+reranker_task: asyncio.Task | None = None
+# Rerank requests waiting to be scored: (pairs, future for their scores)
+rerank_queue: asyncio.Queue | None = None
 # For /ready; the worker has its own connection, which spends most of its time blocked
 ready_client = redis.Redis(
     host=REDIS_HOST, port=REDIS_PORT, socket_connect_timeout=READY_TIMEOUT,
@@ -70,6 +89,22 @@ def get_model():
 
             _model = SentenceTransformer(MODEL_NAME, device=EMBEDDING_DEVICE)
         return _model
+
+
+def get_reranker():
+    """Load the reranker once, on first use. Raises if it can't be loaded."""
+    global _reranker
+    with _model_lock:
+        if _reranker is None:
+            from sentence_transformers import CrossEncoder
+
+            # Passages are at most 800 characters, well within 256 tokens with the question
+            _reranker = CrossEncoder(RERANK_MODEL, device=EMBEDDING_DEVICE, max_length=256)
+        return _reranker
+
+
+def score_pairs(pairs: list[tuple[str, str]]) -> list[float]:
+    return [float(score) for score in get_reranker().predict(pairs, batch_size=16)]
 
 
 def encode(text: str) -> list[float]:
@@ -147,18 +182,55 @@ async def take_batch(client) -> list[str]:
 
 
 async def load_model() -> None:
-    """Load the model at startup, retrying until it works (e.g. once the network is back)."""
-    global _model_error
+    """Load the models at startup, retrying until it works (e.g. once the network is back)."""
+    global _model_error, _reranker_error
     while True:
         try:
             await asyncio.to_thread(get_model)
             _model_error = None
             print("Encoder model loaded")
-            return
+            break
         except Exception as exc:
             _model_error = str(exc)
             print(f"Could not load the model, retrying in {MODEL_RETRY_SECONDS}s: {exc}")
             await asyncio.sleep(MODEL_RETRY_SECONDS)
+    while RERANK_MODEL:
+        try:
+            await asyncio.to_thread(get_reranker)
+            _reranker_error = None
+            print("Reranker loaded")
+            return
+        except Exception as exc:
+            _reranker_error = str(exc)
+            print(f"Could not load the reranker, retrying in {MODEL_RETRY_SECONDS}s: {exc}")
+            await asyncio.sleep(MODEL_RETRY_SECONDS)
+
+
+async def rerank_loop() -> None:
+    """Score every rerank request waiting, up to RERANK_BATCH pairs, in one batch."""
+    while True:
+        pairs, future = await rerank_queue.get()
+        batch = [(pairs, future)]
+        total = len(pairs)
+        while total < RERANK_BATCH and not rerank_queue.empty():
+            item = rerank_queue.get_nowait()
+            batch.append(item)
+            total += len(item[0])
+        rerank_batch_size.observe(total)
+        start = time.monotonic()
+        try:
+            scores = await asyncio.to_thread(score_pairs, [pair for pairs, _ in batch for pair in pairs])
+        except Exception as exc:
+            for _, waiting in batch:
+                if not waiting.done():
+                    waiting.set_exception(exc)
+            continue
+        finally:
+            rerank_duration.observe(time.monotonic() - start)
+        for pairs, waiting in batch:
+            mine, scores = scores[:len(pairs)], scores[len(pairs):]
+            if not waiting.done():  # its request may have given up
+                waiting.set_result(mine)
 
 
 async def worker_loop() -> None:
@@ -189,12 +261,15 @@ async def worker_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global worker
+    global worker, reranker_task, rerank_queue
     loader = asyncio.create_task(load_model())
     worker = asyncio.create_task(worker_loop())
+    rerank_queue = asyncio.Queue()
+    reranker_task = asyncio.create_task(rerank_loop())
     yield
     loader.cancel()
     worker.cancel()
+    reranker_task.cancel()
 
 
 app = FastAPI(title="Encoder Service", lifespan=lifespan)
@@ -217,6 +292,13 @@ async def ready():
         checks["model"] = {"status": "down", "name": MODEL_NAME, "error": _model_error}
     else:
         checks["model"] = {"status": "loading", "name": MODEL_NAME}
+    if RERANK_MODEL:
+        if _reranker is not None:
+            checks["reranker"] = {"status": "ok", "name": RERANK_MODEL}
+        elif _reranker_error:
+            checks["reranker"] = {"status": "down", "name": RERANK_MODEL, "error": _reranker_error}
+        else:
+            checks["reranker"] = {"status": "loading", "name": RERANK_MODEL}
     running = worker is not None and not worker.done()
     checks["queue_worker"] = {"status": "ok" if running else "down"}
     return ready_response(checks)
@@ -268,3 +350,29 @@ async def embed(request: EmbedRequest):
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Encoding failed: {exc}") from exc
     return EmbedResponse(vectors=vectors, dim=len(vectors[0]), model=MODEL_NAME)
+
+
+class RerankRequest(BaseModel):
+    query: str = Field(min_length=1)
+    texts: list[str] = Field(min_length=1, max_length=100)
+
+
+class RerankResponse(BaseModel):
+    scores: list[float]  # in the order of texts; higher is more relevant
+    model: str
+
+
+@app.post("/rerank", response_model=RerankResponse)
+async def rerank(request: RerankRequest):
+    """Score how well each text answers the query."""
+    if not RERANK_MODEL:
+        raise HTTPException(status_code=404, detail="No reranker: RERANK_MODEL is not set")
+    if _reranker is None:
+        raise HTTPException(status_code=503, detail="The reranker is still loading")
+    future = asyncio.get_running_loop().create_future()
+    await rerank_queue.put(([(request.query, text) for text in request.texts], future))
+    try:
+        scores = await future
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Reranking failed: {exc}") from exc
+    return RerankResponse(scores=scores, model=RERANK_MODEL)

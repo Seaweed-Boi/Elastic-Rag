@@ -157,6 +157,9 @@ class QueryInput(BaseModel):
 class Source(BaseModel):
     text: str
     score: float = Field(description="Cosine similarity to the question; 1 is identical")
+    rerank_score: float | None = Field(
+        None, description="The reranker's score, if reranking is on: higher is more relevant",
+    )
     document: str | None = Field(None, description="The name of the document it comes from")
     chunk: int | str | None = Field(None, description="The chunk's position in its document")
 
