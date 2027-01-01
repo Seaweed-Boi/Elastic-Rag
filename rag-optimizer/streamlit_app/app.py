@@ -5,6 +5,8 @@ import requests
 import streamlit as st
 
 API_GATEWAY_URL = os.getenv("API_GATEWAY_URL", "http://localhost:8000")
+API_KEY = os.getenv("API_KEY", "")  # needed when the gateway has API_KEYS set
+HEADERS = {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
 QUERY_TIMEOUT = 65  # a little longer than the gateway's own 60 s limit
 
 st.set_page_config(page_title="RAG Chat", page_icon="💬")
@@ -41,7 +43,8 @@ def ask(query: str) -> dict:
     """One chat message for the answer, or for what went wrong."""
     try:
         response = requests.post(
-            f"{API_GATEWAY_URL}/query", json={"query": query}, timeout=QUERY_TIMEOUT
+            f"{API_GATEWAY_URL}/query", json={"query": query}, headers=HEADERS,
+            timeout=QUERY_TIMEOUT,
         )
     except requests.Timeout:
         return {"role": "assistant", "error": "The request timed out. The backend may be overloaded."}
@@ -50,6 +53,11 @@ def ask(query: str) -> dict:
             "role": "assistant",
             "error": f"Cannot reach the backend at {API_GATEWAY_URL}. Is Docker Compose running?",
         }
+    if response.status_code == 401:
+        return {"role": "assistant", "error": "The gateway needs an API key: set CLIENT_API_KEY to one of its API_KEYS."}
+    if response.status_code == 429:
+        wait = response.headers.get("Retry-After", "a few")
+        return {"role": "assistant", "error": f"Rate limit reached. Try again in {wait} seconds."}
     if not response.ok:
         return {"role": "assistant", "error": f"The backend returned {error_text(response)}"}
     data = response.json()

@@ -1,3 +1,4 @@
+import os
 import random
 
 from locust import HttpUser, task, between
@@ -15,6 +16,14 @@ SAMPLE_QUERIES = [
     "What is the difference between SQL and NoSQL databases?"
 ]
 
+# Needed when the gateway has API_KEYS set. Raise or remove RATE_LIMIT_PER_MINUTE for
+# load tests: every simulated user shares this key, so they share its limit.
+API_KEY = os.getenv("API_KEY", "")
+HEADERS = {"Content-Type": "application/json"}
+if API_KEY:
+    HEADERS["Authorization"] = f"Bearer {API_KEY}"
+
+
 class ChatbotUser(HttpUser):
     wait_time = between(1, 3)  # Wait 1-3 seconds between requests
 
@@ -25,6 +34,6 @@ class ChatbotUser(HttpUser):
         self.client.post(
             "/query",
             json={"query": query},
-            headers={"Content-Type": "application/json"},
+            headers=HEADERS,
             name="/query"
         )

@@ -25,6 +25,10 @@ jobs:
   smoke-test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # Read by docker compose: runs the stack with authentication and rate limiting on
+      API_KEYS: ci-smoke-test-key
+      RATE_LIMIT_PER_MINUTE: 30
     steps:
       - uses: actions/checkout@v7
       - run: docker compose config --quiet
@@ -38,9 +42,16 @@ jobs:
             sleep 5
           done
           exit 1
+      - name: Refuse a query without an API key
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8000/query \
+            -H 'Content-Type: application/json' -d '{"query": "What is caching?"}')
+          echo "status: $code"
+          [ "$code" = 401 ]
       - name: Query the pipeline
         run: |
           curl -fsS -X POST http://127.0.0.1:8000/query \
+            -H "Authorization: Bearer $API_KEYS" \
             -H 'Content-Type: application/json' \
             -d '{"query": "What is caching?"}' | tee response.json
           python3 -c "import json; r = json.load(open('response.json')); assert r['answer'] and r['retrieved_docs'], r"

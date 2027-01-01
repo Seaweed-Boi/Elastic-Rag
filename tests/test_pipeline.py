@@ -122,6 +122,76 @@ def test_gateway_times_out(gateway):
     assert gateway.pending == {}
 
 
+def test_gateway_requires_a_valid_api_key_once_keys_are_set(gateway, monkeypatch):
+    monkeypatch.setattr(gateway.access, "API_KEYS", ["key-one", "key-two"])
+    beat(gateway.test_redis)
+    finish_with(monkeypatch, gateway, {"answer": "yes"})
+    client = TestClient(gateway.app)
+    query = {"query": "hi"}
+
+    missing = client.post("/query", json=query)
+    assert (missing.status_code, missing.headers["www-authenticate"]) == (401, "Bearer")
+    assert client.post("/query", json=query, headers={"Authorization": "Bearer nope"}).status_code == 401
+    assert client.post("/query", json=query, headers={"X-API-Key": "key-one "}).status_code == 401
+    assert client.post("/query", json=query, headers={"Authorization": "Bearer key-two"}).status_code == 200
+    assert client.post("/query", json=query, headers={"X-API-Key": "key-one"}).status_code == 200
+    # Health checks and Prometheus need no key
+    for path in ("/live", "/metrics"):
+        assert client.get(path).status_code == 200
+    assert 'api_gateway_rejected_total{reason="unauthorized"} 3.0' in client.get("/metrics").text
+
+
+def test_gateway_rate_limits_each_client(gateway, monkeypatch):
+    monkeypatch.setattr(gateway.access, "API_KEYS", ["key-one", "key-two"])
+    monkeypatch.setattr(gateway.access, "RATE_LIMIT_PER_MINUTE", 2)
+    beat(gateway.test_redis)
+    finish_with(monkeypatch, gateway, {"answer": "yes"})
+    client = TestClient(gateway.app)
+
+    def ask(key):
+        return client.post("/query", json={"query": "hi"}, headers={"X-API-Key": key})
+
+    assert [ask("key-one").status_code for _ in range(3)] == [200, 200, 429]
+    limited = ask("key-one")
+    assert limited.status_code == 429 and 1 <= int(limited.headers["retry-after"]) <= 60
+    assert ask("key-two").status_code == 200  # its own limit
+    # Redis stores a hash of the key, not the key
+    assert not any("key-one" in name for name in gateway.test_redis.keys("ratelimit:*"))
+    body = client.get("/metrics").text
+    assert 'api_gateway_rejected_total{reason="rate_limited"} 2.0' in body
+    assert 'api_gateway_queries_total{status="rate_limited"} 2.0' in body
+
+
+def test_rate_limit_window_slides_and_refusals_do_not_count(load, monkeypatch):
+    access = load("services/api_gateway", "access")
+    monkeypatch.setattr(access, "RATE_LIMIT_PER_MINUTE", 2)
+    r = fakeredis.FakeAsyncRedis()
+
+    async def status(now):
+        try:
+            await access.check_rate_limit(r, "ip:1.2.3.4", now=now)
+            return "ok"
+        except access.HTTPException as exc:
+            return f"{exc.status_code} after {exc.headers['Retry-After']}"
+
+    async def run():
+        return [await status(t) for t in (0, 1, 2, 30, 60.5, 61.5, 62)]
+
+    # At 60.5 the query from 0 has left the window; refused queries never entered it
+    assert asyncio.run(run()) == [
+        "ok", "ok", "429 after 58", "429 after 30", "ok", "ok", "429 after 59",
+    ]
+
+
+def test_gateway_without_keys_limits_each_ip(gateway, monkeypatch):
+    monkeypatch.setattr(gateway.access, "RATE_LIMIT_PER_MINUTE", 1)
+    beat(gateway.test_redis)
+    finish_with(monkeypatch, gateway, {"answer": "yes"})
+    client = TestClient(gateway.app)
+    assert [client.post("/query", json={"query": "hi"}).status_code for _ in range(2)] == [200, 429]
+    assert gateway.test_redis.keys("ratelimit:*") == ["ratelimit:ip:testclient"]
+
+
 def make_qdrant(collection):
     qdrant = QdrantClient(":memory:")
     qdrant.create_collection(

@@ -74,9 +74,11 @@ This will start:
 
 The first start is slow: the encoder downloads PyTorch and the embedding model.
 
-All ports are published on `127.0.0.1` only, because none of the services has
-authentication. To reach one from another machine, remove the `127.0.0.1:` prefix
-from its `ports` entry in `docker-compose.yml`, knowing that anyone who can reach it can use it.
+All ports are published on `127.0.0.1` only. To reach the gateway from other machines,
+remove the `127.0.0.1:` prefix from its `ports` entry in `docker-compose.yml`, but first
+turn on API keys and rate limiting (see
+[Authentication and Rate Limiting](#authentication-and-rate-limiting)). The other services
+have no authentication at all: keep them on `127.0.0.1`.
 
 ### 3. Verify Services
 ```bash
@@ -158,7 +160,9 @@ print(response.json())
 
 `answered_by` is the LLM worker that answered (its container's hostname).
 
-**Errors:** `502` a pipeline stage failed (see `detail`), `503` Redis or all LLM workers are down, `504` timed out.
+With `API_KEYS` set, send a key: `-H "Authorization: Bearer <key>"` (or `-H "X-API-Key: <key>"`).
+
+**Errors:** `401` missing or invalid API key, `429` rate limit reached (wait `Retry-After` seconds), `502` a pipeline stage failed (see `detail`), `503` Redis or all LLM workers are down, `504` timed out.
 
 ### Chat UI
 ```bash
@@ -234,6 +238,8 @@ python utils/load_tester.py --concurrency 200 --duration 30 --processes 4
 It keeps that many clients sending queries for the given time, then reports throughput
 and p50/p95/p99 latency. One process tops out at a few hundred requests per second, so
 add processes until the throughput stops rising, or you are measuring the load tester.
+With API keys on, add `--api-key <key>`, and turn the rate limit off for the test: all
+the clients share one key, so they share its limit.
 
 ### Load Testing with Locust
 
@@ -271,6 +277,34 @@ Set these in `.env` (see `.env.example`):
 | `RETRIEVER_CONCURRENCY` | `4` | Jobs the retriever runs at once |
 | `ENCODER_BATCH_SIZE` | `32` | Most queries the encoder embeds in one batch |
 | `LLM_REPLICAS` | `2` | LLM workers started by `docker compose up` |
+| `API_KEYS` | empty (no auth) | Comma-separated API keys accepted by the gateway |
+| `RATE_LIMIT_PER_MINUTE` | `0` (no limit) | Queries each client may make in any 60 seconds |
+| `CLIENT_API_KEY` | empty | The key the chat UI, Locust and `load_tester.py` send |
+
+### Authentication and Rate Limiting
+
+Both are off by default, so the stack works out of the box on localhost. Turn them on
+before anyone else can reach the gateway, with a real LLM especially, since every query
+spends API credits. Generate a key per client with `openssl rand -hex 32`, then in `.env`:
+
+```bash
+API_KEYS=<key for the chat UI>,<key for another client>   # comma-separated
+RATE_LIMIT_PER_MINUTE=60                                  # queries per client in any 60 s
+CLIENT_API_KEY=<key for the chat UI>                      # sent by the chat UI and Locust
+```
+
+Then `docker compose up -d` again. Clients send a key as `Authorization: Bearer <key>` or
+`X-API-Key: <key>`; a missing or wrong key gets `401`. Only `/query` needs a key: `/live`,
+`/ready` and `/metrics` stay open for health checks and Prometheus.
+
+The rate limit counts each client's queries over a sliding 60-second window. A client is
+its API key, or its IP address when no keys are set; behind a proxy every client shares
+the proxy's IP, so use keys there. Over the limit, the gateway answers `429` with a
+`Retry-After` header, and refused queries don't count against the limit. Counts are kept
+in Redis (as a hash of the key, never the key itself). The gateway's `/metrics` counts
+refusals in `api_gateway_rejected_total{reason="unauthorized"|"rate_limited"}`.
+
+To rotate a key, add the new one to `API_KEYS`, move clients to it, then remove the old one.
 
 ### Scaling Workers
 

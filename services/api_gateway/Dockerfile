@@ -9,7 +9,7 @@ ENV PYTHONUNBUFFERED=1 PIP_DEFAULT_TIMEOUT=60 PIP_RETRIES=10
 COPY requirements.txt .
 RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt
 
-COPY app.py health.py ./
+COPY app.py health.py access.py ./
 
 EXPOSE 8000
 # One async process: metrics and in-flight counts are kept in memory

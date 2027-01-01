@@ -12,13 +12,14 @@ import uuid
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from pydantic import BaseModel, ConfigDict, Field
 from redis.asyncio import BlockingConnectionPool, Redis
 from redis.exceptions import RedisError
 
+import access
 from health import ready_response, router as health_router
 
 load_dotenv()
@@ -83,6 +84,8 @@ async def listen_for_replies() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global listener
+    if not access.API_KEYS:
+        print("WARNING: API_KEYS is not set, so anyone who can reach this gateway can query it")
     listener = asyncio.create_task(listen_for_replies())
     yield
     listener.cancel()
@@ -192,17 +195,18 @@ async def metrics():
 
 
 @app.post("/query", response_model=FinalResponse)
-async def process_rag_query(body: QueryInput):
+async def process_rag_query(body: QueryInput, client: str = Depends(access.authenticate)):
     """Run the full pipeline: encode -> retrieve -> generate."""
     status = "error"
     try:
+        await access.check_rate_limit(redis_client, client)
         with active_jobs.track_inprogress():
             response = await run_job(body.query)
         status = "success"
         query_latency.observe(response.latency_ms / 1000)
         return response
     except HTTPException as exc:
-        status = "timeout" if exc.status_code == 504 else "error"
+        status = {504: "timeout", 429: "rate_limited"}.get(exc.status_code, "error")
         raise
     except RedisError as exc:
         raise HTTPException(status_code=503, detail=f"Queue unavailable: {exc}") from exc
