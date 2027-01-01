@@ -3,3 +3,6 @@ __pycache__/
 .pytest_cache/
 .venv/
 myenv/
+
+# Downloaded by eval/retrieval_benchmark.py
+eval/.cache/

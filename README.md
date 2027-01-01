@@ -248,6 +248,54 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
+### Retrieval Quality
+```bash
+docker compose up -d                # uses the running encoder and Qdrant
+pip install -r requirements-dev.txt
+python eval/retrieval_benchmark.py
+```
+Measures how often retrieval finds the passage that answers a question, on Wikipedia
+articles from [SQuAD v1.1](https://rajpurkar.github.io/SQuAD-explorer/) (CC BY-SA 4.0;
+downloaded once into `eval/.cache`). It loads 40 of the dev set's 48 articles into a
+temporary collection with the ingest job's code, searches with the retriever's code, and
+deletes the collection afterwards. A question counts as answered if a retrieved chunk is
+from the paragraph the question was written about and contains its answer. Questions
+about the 8 articles left out have no answer in the collection: for those, the pipeline
+should pass the LLM nothing. Options: `--chunk-chars`, `--k`, `--thresholds`, `--keep`
+(reuse the collection), `--json` (save the results).
+
+Results with the defaults (all-MiniLM-L6-v2, 800-character chunks, 3 passages), over 500
+answerable and 200 unanswerable questions:
+
+| | Top 1 | Top 3 | Top 10 |
+|---|---|---|---|
+| Answer found | 58.4% | 77.6% | 89.8% |
+
+| `SCORE_THRESHOLD` | Answer in what the LLM gets | Answerable, got nothing | Unanswerable, got passages |
+|---|---|---|---|
+| 0.3 (default) | 77.6% | 0.2% | 93.5% |
+| 0.4 | 74.2% | 5.2% | 39.5% |
+| 0.5 | 63.8% | 18.4% | 5.0% |
+
+So the default threshold almost never holds anything back: for 93.5% of the questions the
+documents can't answer, the LLM still gets passages, and must notice they don't help.
+
+Experiments (the same questions; not the defaults):
+
+| Change | Top 1 | Top 3 | Cost |
+|---|---|---|---|
+| Whole paragraphs (`--chunk-chars 5000`) | 63.6% | 81.4% | Longer prompts: 3 passages of up to 4,000 characters |
+| 1,200-character chunks | 62.4% | 80.4% | Longer prompts |
+| 300-character chunks | 54.2% | 74.4% | |
+| `BAAI/bge-small-en-v1.5` embeddings | 62.0% | 80.2% | Twice as slow to embed |
+| bge-small and whole paragraphs | 68.4% | 83.0% | Both of the above |
+| Reranking the top 10 with `cross-encoder/ms-marco-TinyBERT-L2-v2` | 73.6% | 85.4% | About 10 ms of CPU per query |
+| Reranking the top 20 with `cross-encoder/ms-marco-MiniLM-L6-v2` | 81.6% | 90.8% | About 250 ms of CPU per query |
+
+A reranker's score is also a much better filter than the similarity threshold: keeping
+passages the TinyBERT reranker scores above -4 leaves 92.8% of answerable questions with
+passages, and only 4.5% of unanswerable ones.
+
 ### Prometheus Metrics
 
 **Access Prometheus UI:**
@@ -445,6 +493,8 @@ Elastic-Rag/
 │   ├── prometheus/
 │   │   └── prometheus.yml      # Metrics config
 │   └── grafana/               # Dashboard and its provisioning
+├── eval/
+│   └── retrieval_benchmark.py # Retrieval quality on SQuAD
 ├── tests/                     # Unit tests
 └── utils/
     └── load_tester.py         # Testing utilities

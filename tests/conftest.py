@@ -13,7 +13,11 @@ def load(monkeypatch):
     """Import a module from one service. Services reuse names such as `app` and `health`."""
 
     def _load(folder: str, module: str):
-        for name in ("app", "health", "access", "worker", "llm_client", "ingestion", "documents", "ingest"):
+        modules = (
+            "app", "health", "access", "worker", "llm_client", "documents", "ingest",
+            "retrieval_benchmark",
+        )
+        for name in modules:
             monkeypatch.delitem(sys.modules, name, raising=False)
         # Every service defines its metrics at import time
         for collector in list(REGISTRY._collector_to_names):

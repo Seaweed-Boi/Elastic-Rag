@@ -767,6 +767,53 @@ def test_chunking_splits_paragraphs_and_long_text(load):
     assert " ".join(chunks).split() == ["word"] * 100
 
 
+def test_chunk_size_can_be_changed_after_import(load, monkeypatch):
+    documents = load("services/api_gateway", "documents")
+    monkeypatch.setattr(documents, "MAX_CHARS", 10)
+    assert documents.chunk_text("aaaa bbbb cccc") == ["aaaa bbbb", "cccc"]
+
+
+def squad_article(title, *paragraphs):
+    return {"title": title, "paragraphs": [
+        {"context": context, "qas": [{"question": q, "answers": [{"text": a}]} for q, a in qas]}
+        for context, qas in paragraphs
+    ]}
+
+
+def test_benchmark_counts_an_answer_only_from_its_own_paragraph(load):
+    bench = load("eval", "retrieval_benchmark")
+    articles = [
+        squad_article("Rivers", ("The Nile is long.  It flows north.", [("Which way?", "north")])),
+        squad_article("Cities", ("Paris lies north of Lyon.", [("Where is Paris?", "north of Lyon")])),
+    ]
+    docs, answerable, unanswerable = bench.split(articles, held_out=1, answerable=5, unanswerable=5, seed=0)
+    assert len(docs) == len(answerable) == len(unanswerable) == 1
+    assert bench.split(articles, 1, 5, 5, 0) == (docs, answerable, unanswerable)  # same every run
+    q = {"question": "Which way?", "document": "Rivers", "paragraph": "the nile is long. it flows north.",
+         "answers": ["north"]}
+    right = {"text": "It flows  north.", "document": "Rivers"}
+    assert bench.answers(q, right)
+    assert not bench.answers(q, {"text": "Paris lies north of Lyon.", "document": "Cities"})  # other article
+    assert not bench.answers(q, {"text": "The Nile is long.", "document": "Rivers"})  # no answer in it
+    assert bench.rank_of_answer(q, [{"text": "The Nile is long.", "document": "Rivers"}, right]) == 2
+
+
+def test_benchmark_report_applies_k_and_the_threshold(load):
+    bench = load("eval", "retrieval_benchmark")
+    q = {"document": "D", "paragraph": "the answer is here", "answers": ["answer"]}
+    miss = {"text": "nothing", "document": "D", "score": 0.9}
+    hit = {"text": "the answer is here", "document": "D", "score": 0.35}
+    results = bench.report(
+        [(q, [miss, hit]), (q, [miss, miss, miss, hit])], [[{"text": "x", "document": "E", "score": 0.5}]],
+        k=3, thresholds=[0.0, 0.4, 0.6],
+    )
+    assert (results["hit@1"], results["hit@3"], results["hit@10"]) == (0, 0.5, 1)
+    assert results["mrr@10"] == (1 / 2 + 1 / 4) / 2
+    rows = {row["threshold"]: row for row in results["thresholds"]}
+    assert rows[0.0]["answer_found"] == 0.5 and rows[0.4]["answer_found"] == 0  # 0.35 is cut
+    assert rows[0.6]["unanswerable_with_passages"] == 0 and rows[0.4]["unanswerable_with_passages"] == 1
+
+
 def fake_encoder(model="m", calls=None):
     async def encode(texts):
         if calls is not None:
