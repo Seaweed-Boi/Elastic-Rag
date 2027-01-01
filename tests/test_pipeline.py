@@ -6,6 +6,7 @@ import time
 import fakeredis
 import pytest
 from fastapi.testclient import TestClient
+from prometheus_client import generate_latest
 from qdrant_client import AsyncQdrantClient, QdrantClient, models
 
 
@@ -88,6 +89,114 @@ def test_gateway_delivers_replies_to_waiting_requests(gateway, monkeypatch):
     worker.join()
     assert answers == ["re: a", "re: b", "re: c"]
     assert gateway.pending == {}
+
+
+def read_events(response):
+    """The (event, data) pairs of a server-sent event stream."""
+    events, event = [], None
+    for line in response.iter_lines():
+        if line.startswith("event: "):
+            event = line[7:]
+        elif line.startswith("data: "):
+            events.append((event, json.loads(line[6:])))
+    return events
+
+
+def stream_pipeline(gateway, *replies, delay=0):
+    """Stands in for the workers: answers one job with the given messages."""
+    def run():
+        _, raw = gateway.test_redis.blpop("job:encoder_in", timeout=5)
+        job = json.loads(raw)
+        assert job["stream"] is True
+        time.sleep(delay)
+        for reply in replies:
+            gateway.test_redis.rpush(job["reply_to"], json.dumps({"job_id": job["job_id"], **reply}))
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread
+
+
+def test_gateway_streams_the_answer_as_server_sent_events(gateway, monkeypatch):
+    monkeypatch.setattr(gateway, "QUERY_TIMEOUT", 5)
+    beat(gateway.test_redis)
+    sources = [{"text": "doc", "score": 0.8, "document": "corpus.txt", "chunk": 1}]
+    thread = stream_pipeline(
+        gateway,
+        {"type": "start", "sources": sources, "worker_id": "w1"},
+        {"type": "delta", "text": "Hel"},
+        {"type": "delta", "text": "lo"},
+        {"answer": "Hello", "retrieved_docs": ["doc"], "sources": sources, "worker_id": "w1"},
+    )
+    with TestClient(gateway.app) as client:  # runs the reply listener
+        with client.stream("POST", "/query/stream", json={"query": "hi"}) as response:
+            assert response.headers["content-type"].startswith("text/event-stream")
+            events = read_events(response)
+        metrics = client.get("/metrics").text
+    thread.join()
+    assert [name for name, _ in events] == ["start", "delta", "delta", "done"]
+    assert events[0][1]["sources"] == sources and events[0][1]["answered_by"] == "w1"
+    assert "".join(data["text"] for name, data in events if name == "delta") == "Hello"
+    done = events[-1][1]
+    assert (done["answer"], done["sources"], done["answered_by"]) == ("Hello", sources, "w1")
+    assert gateway.pending == {}
+    assert "api_gateway_first_token_seconds_count 1.0" in metrics
+    assert 'api_gateway_queries_total{status="success"} 1.0' in metrics
+
+
+def test_gateway_streams_pipeline_errors_as_error_events(gateway, monkeypatch):
+    monkeypatch.setattr(gateway, "QUERY_TIMEOUT", 5)
+    beat(gateway.test_redis)
+    thread = stream_pipeline(gateway, {"error": "Encoding failed: boom"})
+    with TestClient(gateway.app) as client:
+        with client.stream("POST", "/query/stream", json={"query": "hi"}) as response:
+            events = read_events(response)
+    thread.join()
+    assert events == [("error", {"status": 502, "detail": "Encoding failed: boom"})]
+    assert gateway.query_counter.labels(status="error")._value.get() == 1
+
+
+def test_gateway_keeps_a_quiet_stream_open(gateway, monkeypatch):
+    monkeypatch.setattr(gateway, "QUERY_TIMEOUT", 5)
+    monkeypatch.setattr(gateway, "KEEPALIVE_SECONDS", 0.05)
+    beat(gateway.test_redis)
+    thread = stream_pipeline(gateway, {"answer": "late"}, delay=0.5)
+    with TestClient(gateway.app) as client:
+        with client.stream("POST", "/query/stream", json={"query": "hi"}) as response:
+            lines = list(response.iter_lines())
+    thread.join()
+    assert ": keep-alive" in lines and "event: done" in lines
+
+
+def test_gateway_cancels_a_stream_that_times_out(gateway):
+    beat(gateway.test_redis)
+    with TestClient(gateway.app).stream("POST", "/query/stream", json={"query": "hi"}) as response:
+        events = read_events(response)
+    assert events == [("error", {"status": 504, "detail": "Job timed out before completion"})]
+    job = json.loads(gateway.test_redis.lpop("job:encoder_in"))
+    assert gateway.test_redis.exists(gateway.CANCEL_PREFIX + job["job_id"])
+
+
+def test_gateway_refuses_streams_before_they_start(gateway, monkeypatch):
+    client = TestClient(gateway.app)
+    response = client.post("/query/stream", json={"query": "hi"})
+    assert (response.status_code, response.json()["detail"]) == (503, "No LLM workers are available")
+    monkeypatch.setattr(gateway.access, "API_KEYS", ["key"])
+    assert client.post("/query/stream", json={"query": "hi"}).status_code == 401
+    assert client.post("/query/stream", json={"query": " "}, headers={"X-API-Key": "key"}).status_code == 422
+
+
+def test_gateway_gives_queries_only_their_final_result(gateway):
+    async def run():
+        future = asyncio.get_running_loop().create_future()
+        gateway.pending["j"] = future
+        gateway.deliver(json.dumps({"job_id": "j", "type": "start", "sources": []}))
+        gateway.deliver(json.dumps({"job_id": "j", "type": "delta", "text": "x"}))
+        assert not future.done()
+        gateway.deliver(json.dumps({"job_id": "j", "answer": "x"}))
+        assert future.result()["answer"] == "x"
+        gateway.pending.clear()
+    asyncio.run(run())
 
 
 def test_gateway_ignores_late_and_malformed_replies(gateway):
@@ -223,6 +332,9 @@ def test_retriever_builds_the_prompt_for_the_shared_llm_queue(load):
     assert out["sources"] == [{"text": "relevant", "score": 1.0, "document": "notes.txt", "chunk": 3}]
     assert "relevant" in out["prompt"] and out["prompt"].endswith("q?")
     assert out["deadline"] == deadline
+    assert "stream" not in out
+    worker.handle_job(r, make_qdrant(worker.QDRANT_COLLECTION), json.dumps({**job, "stream": True}))
+    assert json.loads(r.lpop("job:llm_in"))["stream"] is True
 
 
 def test_retriever_fails_fast_without_workers(load):
@@ -436,11 +548,27 @@ def test_llm_worker_reports_failures_as_errors(load, monkeypatch):
 
 
 class Reply:
-    def __init__(self, status, body=None):
-        self.status_code, self.ok, self.body = status, status < 400, body
+    def __init__(self, status, body=None, lines=()):
+        self.status_code, self.ok, self.body, self.lines = status, status < 400, body, lines
+        self.closed = False
 
     def json(self):
         return self.body
+
+    def iter_lines(self, decode_unicode=False):
+        for line in self.lines:
+            if isinstance(line, Exception):
+                raise line
+            yield line
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 
 def test_llm_client_calls_openai_compatible_api_and_retries(load, monkeypatch):
@@ -452,7 +580,7 @@ def test_llm_client_calls_openai_compatible_api_and_retries(load, monkeypatch):
     replies = [Reply(500), Reply(200, {"choices": [{"message": {"content": "hello"}}]})]
     calls = []
 
-    def post(url, json, headers, timeout):
+    def post(url, json, headers, timeout, stream):
         calls.append((url, json["model"], headers))
         return replies.pop(0)
 
@@ -476,7 +604,7 @@ def test_llm_client_stays_within_the_deadline(load, monkeypatch):
     client = load("services/llm_generator", "llm_client")
     timeouts = []
 
-    def post(url, json, headers, timeout):
+    def post(url, json, headers, timeout, stream):
         timeouts.append(timeout)
         return Reply(200, {"answer": "ok"})
 
@@ -486,6 +614,128 @@ def test_llm_client_stays_within_the_deadline(load, monkeypatch):
     with pytest.raises(client.LLMError, match="deadline"):
         client.generate("p", deadline=time.time() - 1)
     assert len(timeouts) == 1
+
+
+def sse_lines(*events, done=True):
+    lines = []
+    for event in events:
+        lines += [f"data: {json.dumps(event)}", ""]
+    return lines + (["data: [DONE]", ""] if done else [])
+
+
+def test_llm_client_streams_from_an_openai_compatible_api(load, monkeypatch):
+    client = load("services/llm_generator", "llm_client")
+    monkeypatch.setattr(client, "API_BASE", "https://llm.test/v1")
+    monkeypatch.setattr(client, "MODEL", "some-model")
+    monkeypatch.setattr(client, "BACKOFF", 0)
+    body = sse_lines(
+        {"choices": [{"delta": {"role": "assistant"}}]},
+        {"choices": [{"delta": {"content": "Hel"}}]},
+        {"choices": [{"delta": {"content": "lo"}}]},
+        {"choices": [], "usage": {"total_tokens": 3}},
+    )
+    replies = [Reply(503), Reply(200, lines=[": comment", *body])]
+    sent = []
+
+    def post(url, json, headers, timeout, stream):
+        sent.append((json["stream"], stream))
+        return replies.pop(0)
+
+    monkeypatch.setattr(client.requests, "post", post)
+    assert list(client.generate_stream("p")) == ["Hel", "lo"]
+    assert sent == [(True, True)] * 2  # retried: nothing had been sent yet
+
+
+def test_llm_client_streams_from_the_mock_and_reports_failures(load, monkeypatch):
+    client = load("services/llm_generator", "llm_client")
+    reply = Reply(200, lines=sse_lines({"text": "a "}, {"text": "b"}))
+    monkeypatch.setattr(client.requests, "post", lambda *a, **k: reply)
+    assert "".join(client.generate_stream("p")) == "a b"
+    assert reply.closed
+
+    monkeypatch.setattr(client.requests, "post", lambda *a, **k: Reply(200, lines=sse_lines()))
+    with pytest.raises(client.LLMError, match="empty"):
+        list(client.generate_stream("p"))
+    broken = Reply(200, lines=[*sse_lines({"text": "a"}, done=False), client.requests.ConnectionError()])
+    monkeypatch.setattr(client.requests, "post", lambda *a, **k: broken)
+    stream = client.generate_stream("p")
+    assert next(stream) == "a"
+    with pytest.raises(client.LLMError, match="stream failed"):
+        next(stream)
+
+
+def test_llm_client_stream_stops_at_the_deadline(load, monkeypatch):
+    client = load("services/llm_generator", "llm_client")
+    now = [1000.0]
+    monkeypatch.setattr(client.time, "time", lambda: now[0])
+
+    def lines():
+        yield from sse_lines({"text": "a"}, done=False)
+        now[0] += 10  # the LLM is slow
+        yield from sse_lines({"text": "b"})
+
+    reply = Reply(200)
+    reply.iter_lines = lambda decode_unicode=False: lines()
+    monkeypatch.setattr(client.requests, "post", lambda *a, **k: reply)
+    stream = client.generate_stream("p", deadline=1005)
+    assert next(stream) == "a"
+    with pytest.raises(client.LLMError, match="deadline"):
+        next(stream)
+    assert reply.closed
+
+
+def messages_of(r):
+    return [json.loads(raw) for raw in r.lrange(REPLIES, 0, -1)]
+
+
+def test_llm_worker_streams_the_answer_in_pieces(load, monkeypatch):
+    worker = load("services/llm_generator", "worker")
+    r = fakeredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(worker, "generate_stream", lambda prompt, job_id, deadline: (p for p in ["Hel", "lo"]))
+    sources = [{"text": "doc", "score": 0.7}]
+    job = {"job_id": "a", "prompt": "p", "sources": sources, "stream": True, "reply_to": REPLIES}
+    worker.handle_job(r, json.dumps(job))
+    start, *deltas, final = messages_of(r)
+    assert (start["type"], start["sources"], start["worker_id"]) == ("start", sources, worker.WORKER_ID)
+    assert [d["text"] for d in deltas] == ["Hel", "lo"]
+    assert (final["answer"], final["sources"], "type" in final) == ("Hello", sources, False)
+
+
+def test_llm_worker_stops_a_stream_the_gateway_cancelled(load, monkeypatch):
+    worker = load("services/llm_generator", "worker")
+    r = fakeredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(worker, "CANCEL_CHECK_SECONDS", 0)
+    closed = []
+
+    def pieces(prompt, job_id, deadline):
+        try:
+            for n in range(100):
+                if n == 2:
+                    r.set(worker.CANCEL_PREFIX + job_id, 1)  # the client left
+                yield f"{n} "
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(worker, "generate_stream", pieces)
+    worker.handle_job(r, json.dumps({"job_id": "a", "prompt": "p", "stream": True, "reply_to": REPLIES}))
+    kinds = [m.get("type", "final") for m in messages_of(r)]
+    assert kinds == ["start", "delta", "delta", "delta"] and closed  # no final result
+
+    r.delete(REPLIES)  # a job cancelled before any worker took it isn't started at all
+    worker.handle_job(r, json.dumps({"job_id": "a", "prompt": "p", "stream": True, "reply_to": REPLIES}))
+    assert messages_of(r) == []
+    assert 'rag_stage_jobs_total{outcome="cancelled",stage="llm"} 2.0' in generate_latest().decode()
+
+
+def test_mock_llm_streams_the_answer_a_word_at_a_time(load, monkeypatch):
+    mock = load("services/mock_llm", "app")
+    monkeypatch.setattr(mock.time, "sleep", lambda _: None)
+    response = TestClient(mock.app).post("/generate/stream", json={"prompt": "What is an API?"})
+    assert response.headers["content-type"].startswith("text/event-stream")
+    data = [line[6:] for line in response.text.splitlines() if line.startswith("data: ")]
+    assert data[-1] == "[DONE]"
+    words = [json.loads(d)["text"] for d in data[:-1]]
+    assert len(words) > 5 and "".join(words) == mock.MOCK_RESPONSES["api"]
 
 
 def mock_answer(load, monkeypatch, prompt):

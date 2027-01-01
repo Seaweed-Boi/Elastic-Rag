@@ -3,13 +3,20 @@ Quick mock LLM service for local testing.
 
 Answers from the top retrieved passage in the prompt, so you can see retrieval working
 without a real LLM. With no passages, it falls back to canned answers by keyword.
+/generate/stream sends the same answer a word at a time, as server-sent events.
 """
+import json
+import os
 import re
 from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 import time
 from health import router as health_router
 app = FastAPI(title="Mock LLM Service", version="1.0")
+# Seconds per word when streaming. Empty: the whole answer takes as long as /generate's,
+# so streamed and plain queries load the system alike. Set e.g. 0.05 to watch it type.
+STREAM_WORD_SECONDS = os.getenv("MOCK_STREAM_WORD_SECONDS", "")
 
 app.include_router(health_router)
 class GenerateRequest(BaseModel):
@@ -57,6 +64,18 @@ def canned_answer(text: str) -> str:
     return MOCK_RESPONSES["default"]
 
 
+def thinking_seconds(answer: str) -> float:
+    """Simulated processing time, 50-150 ms, to be realistic."""
+    return 0.05 + (len(answer) % 100) * 0.001
+
+
+def answer_for(request: GenerateRequest) -> str:
+    # Support both 'prompt' and 'query' fields
+    text = request.prompt or request.query or ""
+    passage = top_passage(text)
+    return f"(mock) From the documents: {passage}" if passage else canned_answer(text)
+
+
 @app.post("/generate", response_model=GenerateResponse)
 def generate_response(request: GenerateRequest):
     """
@@ -64,15 +83,9 @@ def generate_response(request: GenerateRequest):
     against a mock knowledge base.
     """
     start_time = time.time()
-    
-    # Support both 'prompt' and 'query' fields
-    text = request.prompt or request.query or ""
-    
-    passage = top_passage(text)
-    answer = f"(mock) From the documents: {passage}" if passage else canned_answer(text)
+    answer = answer_for(request)
 
-    # Simulate some processing time (50-200ms to be realistic)
-    time.sleep(0.05 + (len(answer) % 100) * 0.001)
+    time.sleep(thinking_seconds(answer))
     
     latency_ms = (time.time() - start_time) * 1000
     
@@ -81,6 +94,25 @@ def generate_response(request: GenerateRequest):
         answer=answer,
         latency_ms=latency_ms
     )
+
+@app.post("/generate/stream")
+def generate_stream(request: GenerateRequest):
+    """The same answer, one word at a time: `data: {"text": "..."}` events, then [DONE]."""
+    answer = answer_for(request)
+    words = re.findall(r"\S+\s*", answer)
+    if STREAM_WORD_SECONDS:
+        pause = float(STREAM_WORD_SECONDS)
+    else:
+        pause = thinking_seconds(answer) / max(len(words), 1)
+
+    def events():
+        for word in words:
+            time.sleep(pause)  # like a real LLM writing
+            yield f"data: {json.dumps({'text': word})}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream")
+
 
 if __name__ == "__main__":
     import uvicorn

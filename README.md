@@ -7,6 +7,7 @@ A high-performance **Retrieval-Augmented Generation (RAG)** system with microser
 - **Microservices Architecture**: Modular design with independent services (API Gateway, Encoder, Retriever, LLM Generator)
 - **Vector Search**: Qdrant-powered semantic search for document retrieval
 - **Documents API**: Add, replace and delete documents while the system runs (`PUT /documents/<name>`), no reload needed
+- **Streamed answers**: `/query/stream` sends the answer as it is written (server-sent events), so text appears in tens of milliseconds instead of after the whole answer
 - **Message Queue**: Redis-based asynchronous job processing
 - **Elastic LLM workers**: Scale with `docker compose up --scale llm_generator=N`, even under load. Workers share one queue, register themselves, and pick up each other's jobs if one dies
 - **Monitoring**: Real-time metrics collection with Prometheus
@@ -193,13 +194,51 @@ With `API_KEYS` set, send a key: `-H "Authorization: Bearer <key>"` (or `-H "X-A
 
 **Errors:** `401` missing or invalid API key, `429` rate limit reached (wait `Retry-After` seconds), `502` a pipeline stage failed (see `detail`), `503` Redis or all LLM workers are down, `504` timed out.
 
+### Streamed Answers
+`POST /query/stream` takes the same body as `/query`, and sends the answer while the LLM
+writes it, as [server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events):
+```bash
+curl -N -X POST http://localhost:8000/query/stream \
+  -H "Content-Type: application/json" \
+  -d '{"query": "What is caching?"}'
+```
+```
+event: start
+data: {"job_id": "...", "sources": [...], "answered_by": "f67f989f64fb"}
+
+event: delta
+data: {"text": "(mock) "}
+
+event: delta
+data: {"text": "From "}
+
+...
+
+event: done
+data: {"job_id": "...", "answer": "(mock) From the documents: ...", "sources": [...], "latency_ms": 152.4, ...}
+```
+- `start` comes once the passages are found, with the same `sources` as `/query`.
+- `delta` carries the next piece of the answer; join their `text` for the whole answer.
+- `done` ends the stream with exactly what `/query` would have returned.
+- `error` ends it instead, with a `status` (`502` or `504`, as for `/query`) and a `detail`.
+
+Lines starting with `:` are keep-alive comments, sent when nothing else has been sent for
+15 seconds; SSE clients ignore them. Refusals (`401`, `422`, `429`, `503`) come as ordinary
+HTTP errors before the stream starts. If the client disconnects, the LLM worker stops
+writing the answer, which with a real LLM stops spending tokens on it.
+
+With a real LLM, streaming uses its API's streaming mode (`"stream": true`). The mock
+sends its answer a word at a time, taking as long as `/query` in total; set
+`MOCK_STREAM_WORD_SECONDS=0.05` to watch it being written.
+
 ### Chat UI
 ```bash
 docker compose --profile ui up -d   # http://localhost:8501
 ```
 
-Each answer shows the passages it was based on (under **Sources**), its latency and the
-LLM worker that answered. The sidebar shows whether the gateway is ready.
+Answers appear as they are written (from `/query/stream`). Each one shows the passages it
+was based on (under **Sources**), its latency and the LLM worker that answered. The
+sidebar shows whether the gateway is ready.
 
 ## 📊 Monitoring & Testing
 
@@ -238,6 +277,13 @@ histogram_quantile(0.95, rate(api_gateway_query_latency_seconds_bucket[30s]))
 rate(api_gateway_query_latency_seconds_sum[30s]) / rate(api_gateway_query_latency_seconds_count[30s])
 ```
 
+**Time to the first piece of a streamed answer (p95):**
+```promql
+histogram_quantile(0.95, rate(api_gateway_first_token_seconds_bucket[30s]))
+```
+Streamed queries count in `api_gateway_queries_total` like others, with one more status:
+`cancelled`, when the client left before the end.
+
 **Finding the bottleneck.** Every stage (`encoder`, `retriever`, `llm`) reports the same
 metrics, so you can see where the time goes:
 
@@ -266,7 +312,7 @@ docker compose --profile dashboard up -d   # http://localhost:3000/d/elastic-rag
 A ready-made dashboard over the metrics above, refreshed every 5 seconds:
 
 - **Overview:** answered queries per second, share failed, p95 latency, live LLM workers, and queries in progress
-- **Traffic:** queries by result, and p50/p95/p99 latency
+- **Traffic:** queries by result, p50/p95/p99 latency, and the time to the first piece of streamed answers
 - **Pipeline stages:** how long jobs wait before each stage (the bottleneck is where this jumps), time per job, jobs by outcome, queue lengths, and encoder batch size
 - **LLM workers and access:** answers per worker, and queries refused for a bad API key or the rate limit
 
@@ -285,7 +331,8 @@ It keeps that many clients sending queries for the given time, then reports thro
 and p50/p95/p99 latency. One process tops out at a few hundred requests per second, so
 add processes until the throughput stops rising, or you are measuring the load tester.
 With API keys on, add `--api-key <key>`, and turn the rate limit off for the test: all
-the clients share one key, so they share its limit.
+the clients share one key, so they share its limit. Add `--stream` to use `/query/stream`;
+it then also reports the time to the first piece of each answer.
 
 ### Load Testing with Locust
 
@@ -328,6 +375,7 @@ Set these in `.env` (see `.env.example`):
 | `ADMIN_API_KEYS` | empty | Keys that may also add, replace and delete documents |
 | `RATE_LIMIT_PER_MINUTE` | `0` (no limit) | Queries each client may make in any 60 seconds |
 | `CLIENT_API_KEY` | empty | The key the chat UI, Locust and `load_tester.py` send |
+| `MOCK_STREAM_WORD_SECONDS` | empty | Seconds per word of the mock's streamed answers; empty takes as long as `/query` |
 
 ### Authentication and Rate Limiting
 
@@ -475,7 +523,24 @@ No request failed in any of these runs. Past saturation, extra clients wait in t
 instead of failing. At 275 req/s the LLM stage is the limit: the encoder (batches of
 about 7 queries, 23 ms each) and the retriever (5 ms per job) have room to spare.
 
-*Measured with `utils/load_tester.py` (4 processes from 200 clients up), 20 s per run, on
+Streaming (defaults, 2 LLM workers):
+
+| Mock LLM | Clients | Endpoint | Throughput | First piece p50 | Whole answer p50 |
+|---|---|---|---|---|---|
+| About 120 ms per answer | 1 | `/query` | 7.0 req/s | | 145 ms |
+| | 1 | `/query/stream` | 6.2 req/s | 30 ms | 164 ms |
+| | 100 | `/query` | 69 req/s | | 1.4 s |
+| | 100 | `/query/stream` | 57 req/s | 1.6 s | 1.7 s |
+| 50 ms per word (like a slow LLM) | 1 | `/query/stream` | 0.5 req/s | 83 ms | 2.1 s |
+
+With one client, text appears in 30 ms; with a slow LLM, after 83 ms instead of 2.1 s.
+Under full load the first piece comes late too, because queries wait in the LLM queue
+first. Streaming costs a little throughput with the fast mock: each of an answer's ~40
+pieces is sent through Redis separately, which keeps an LLM thread busy about 25 ms longer
+per answer. With a real LLM, whose answers take seconds, that is negligible.
+
+*Measured with `utils/load_tester.py` (4 processes from 200 clients up; 2 for the
+streaming runs), 15 to 20 s per run, on
 one 16-core machine running the stack in rootless Podman. Treat the numbers as relative:
 your hardware and LLM will differ.*
 
