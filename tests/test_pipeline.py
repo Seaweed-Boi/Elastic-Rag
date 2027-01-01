@@ -6,7 +6,7 @@ import time
 import fakeredis
 import pytest
 from fastapi.testclient import TestClient
-from qdrant_client import QdrantClient, models
+from qdrant_client import AsyncQdrantClient, QdrantClient, models
 
 
 @pytest.fixture
@@ -55,7 +55,7 @@ def test_gateway_without_live_workers_returns_503(gateway):
 
 def test_gateway_queues_the_job_and_reports_who_answered(gateway, monkeypatch):
     beat(gateway.test_redis)
-    source = {"text": "doc", "score": 0.82, "chunk": 4}
+    source = {"text": "doc", "score": 0.82, "document": "corpus.txt", "chunk": 4}
     finish_with(monkeypatch, gateway, {
         "answer": "yes", "retrieved_docs": ["doc"], "sources": [source], "worker_id": "w1",
     })
@@ -203,8 +203,8 @@ def make_qdrant(collection):
         vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE),
     )
     qdrant.upsert(collection, points=[
-        models.PointStruct(id=0, vector=[1, 0], payload={"document": "relevant"}),
-        models.PointStruct(id=1, vector=[0, 1], payload={"document": "unrelated"}),
+        models.PointStruct(id=0, vector=[1, 0], payload={"document": "relevant", "source": "notes.txt", "chunk": 3}),
+        models.PointStruct(id=1, vector=[0, 1], payload={"document": "unrelated", "source": "notes.txt", "chunk": 4}),
     ])
     return qdrant
 
@@ -219,8 +219,8 @@ def test_retriever_builds_the_prompt_for_the_shared_llm_queue(load):
     out = json.loads(r.lpop("job:llm_in"))
     assert out["reply_to"] == REPLIES
     assert out["retrieved_docs"] == ["relevant"]
-    # "unrelated" is below SCORE_THRESHOLD; chunk is the position ingestion gave it
-    assert out["sources"] == [{"text": "relevant", "score": 1.0, "chunk": 0}]
+    # "unrelated" is below SCORE_THRESHOLD
+    assert out["sources"] == [{"text": "relevant", "score": 1.0, "document": "notes.txt", "chunk": 3}]
     assert "relevant" in out["prompt"] and out["prompt"].endswith("q?")
     assert out["deadline"] == deadline
 
@@ -247,6 +247,22 @@ def test_retriever_finds_collection_through_alias(load):
     job = {"job_id": "a", "query": "q?", "vector": [1, 0]}
     worker.handle_job(r, qdrant, json.dumps(job))
     assert json.loads(r.lpop("job:llm_in"))["retrieved_docs"] == ["relevant"]
+
+
+def test_retriever_reads_chunks_loaded_by_older_versions(load):
+    worker = load("services/retriever_service", "worker")
+    r = fakeredis.FakeRedis(decode_responses=True)
+    beat(r)
+    qdrant = QdrantClient(":memory:")
+    qdrant.create_collection(
+        worker.QDRANT_COLLECTION, vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE),
+    )
+    qdrant.upsert(worker.QDRANT_COLLECTION, points=[
+        models.PointStruct(id=7, vector=[1, 0], payload={"document": "old"}),
+    ])
+    worker.handle_job(r, qdrant, json.dumps({"job_id": "a", "query": "q?", "vector": [1, 0]}))
+    source = json.loads(r.lpop("job:llm_in"))["sources"][0]
+    assert (source["document"], source["chunk"]) == (None, 7)
 
 
 def test_every_stage_drops_expired_jobs(load, monkeypatch):
@@ -494,84 +510,232 @@ def test_mock_llm_without_passages_matches_only_the_question(load, monkeypatch):
 
 
 def test_chunking_splits_paragraphs_and_long_text(load):
-    ingestion = load("utils", "ingestion")
-    assert ingestion.chunk_text("one\ntwo\n\n\n\nthree") == ["one two", "three"]
-    chunks = ingestion.chunk_text("word " * 100, max_chars=50)
+    documents = load("services/api_gateway", "documents")
+    assert documents.chunk_text("one\ntwo\n\n\n\nthree") == ["one two", "three"]
+    chunks = documents.chunk_text("word " * 100, max_chars=50)
     assert all(len(c) <= 50 for c in chunks)
     assert " ".join(chunks).split() == ["word"] * 100
 
 
-def fake_encoder(model="m"):
-    def encode(text):
-        return [float(len(text)), 1.0], model
+def fake_encoder(model="m", calls=None):
+    async def encode(texts):
+        if calls is not None:
+            calls.extend(texts)
+        return [[float(len(text)), 1.0] for text in texts], model
     return encode
 
 
-def served(qdrant, name):
-    points = qdrant.scroll(name, with_payload=True)[0]
-    return sorted(p.payload["document"] for p in points)
-
-
-def test_ingestion_switches_alias_and_skips_unchanged_corpus(load):
-    ingestion = load("utils", "ingestion")
-    qdrant = QdrantClient(":memory:")
-    alias = ingestion.COLLECTION
-
-    assert ingestion.ingest(qdrant, ["a", "bb"], fake_encoder())
-    first = ingestion.alias_target(qdrant)
-    assert served(qdrant, alias) == ["a", "bb"]
-
-    assert not ingestion.ingest(qdrant, ["a", "bb"], fake_encoder())  # unchanged
-    assert ingestion.alias_target(qdrant) == first
-
-    assert ingestion.ingest(qdrant, ["a", "bb"], fake_encoder("other-model"))  # new model
-    assert ingestion.ingest(qdrant, ["ccc"], fake_encoder("other-model"))  # new corpus
-    assert served(qdrant, alias) == ["ccc"]
-    names = {c.name for c in qdrant.get_collections().collections}
-    assert names == {ingestion.alias_target(qdrant)}  # old versions are cleaned up
-
-
-def test_forced_ingestion_never_removes_the_served_collection(load, monkeypatch):
-    ingestion = load("utils", "ingestion")
-    qdrant = QdrantClient(":memory:")
-    ingestion.ingest(qdrant, ["a"], fake_encoder())
-    first = ingestion.alias_target(qdrant)
-    deleted = []
-    real_delete = qdrant.delete_collection
-    monkeypatch.setattr(qdrant, "delete_collection", lambda name: deleted.append(name) or real_delete(name))
-
-    assert ingestion.ingest(qdrant, ["a"], fake_encoder(), force=True)
-    forced = ingestion.alias_target(qdrant)
-    assert forced != first and deleted == [first]  # old one removed only after the switch
-    assert served(qdrant, ingestion.COLLECTION) == ["a"]
-    assert not ingestion.ingest(qdrant, ["a"], fake_encoder())  # forced copy counts as current
-    assert ingestion.ingest(qdrant, ["a"], fake_encoder(), force=True)
-
-
-def test_ingestion_replaces_a_collection_from_the_old_layout(load):
-    ingestion = load("utils", "ingestion")
-    qdrant = QdrantClient(":memory:")
-    qdrant.create_collection(
-        ingestion.COLLECTION,
-        vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE),
+def make_documents(load, model="m", calls=None):
+    documents = load("services/api_gateway", "documents")
+    docs = documents.Documents(
+        AsyncQdrantClient(":memory:"), fakeredis.FakeAsyncRedis(decode_responses=True),
+        fake_encoder(model, calls), "rag_collection",
     )
-    assert ingestion.ingest(qdrant, ["new"], fake_encoder())
-    assert served(qdrant, ingestion.COLLECTION) == ["new"]
+    return documents, docs
 
 
-def test_ingestion_failure_keeps_serving_old_data(load):
-    ingestion = load("utils", "ingestion")
-    qdrant = QdrantClient(":memory:")
-    ingestion.ingest(qdrant, ["old"], fake_encoder())
+async def served(docs):
+    """Each document's chunks as stored, in order."""
+    points, _ = await docs.qdrant.scroll(docs.alias, limit=1000, with_payload=True)
+    by_name = {}
+    for point in sorted(points, key=lambda p: (p.payload.get("source", ""), p.payload.get("chunk", 0))):
+        by_name.setdefault(point.payload.get("source"), []).append(point.payload["document"])
+    return by_name
 
-    def broken(text):
-        if text == "second":
-            raise RuntimeError("encoder down")
-        return [1.0, 0.0], "m"
 
-    with pytest.raises(RuntimeError):
-        ingestion.ingest(qdrant, ["first", "second"], broken)
-    assert served(qdrant, ingestion.COLLECTION) == ["old"]
+def test_ingest_loads_the_corpus_and_keeps_added_documents(load):
+    async def run():
+        documents, docs = make_documents(load)
+        assert (await docs.sync("corpus.txt", "a\n\nbb")).startswith("Rebuilt")
+        first = await docs.alias_target()
+        assert await docs.put("notes.txt", "n1\n\nn2") == {"name": "notes.txt", "chunks": 2, "status": "created"}
+
+        assert await docs.sync("corpus.txt", "a\n\nbb") == "corpus.txt: unchanged, 2 chunks"
+        assert await docs.sync("corpus.txt", "ccc") == "corpus.txt: replaced, 1 chunks"
+        assert await docs.alias_target() == first  # changed in place
+        assert await served(docs) == {"corpus.txt": ["ccc"], "notes.txt": ["n1", "n2"]}
+        assert await docs.list_documents() == [{"name": "corpus.txt", "chunks": 1}, {"name": "notes.txt", "chunks": 2}]
+    asyncio.run(run())
+
+
+def test_a_new_model_embeds_every_document_again_into_a_new_collection(load):
+    async def run():
+        documents, docs = make_documents(load)
+        await docs.sync("corpus.txt", "a")
+        await docs.put("notes.txt", "n1\n\nn2")
+        first = await docs.alias_target()
+
+        calls = []
+        docs.encode = fake_encoder("other-model", calls)
+        with pytest.raises(documents.NeedsRebuild):  # uploads refuse until it is rebuilt
+            await docs.put("more.txt", "x")
+        assert (await docs.sync("corpus.txt", "a")).startswith("Rebuilt")
+        assert await docs.alias_target() != first
+        assert await served(docs) == {"corpus.txt": ["a"], "notes.txt": ["n1", "n2"]}
+        assert sorted(calls) == ["a", "a", "n1", "n2", "x"]  # embedded with the new model
+        names = {c.name for c in (await docs.qdrant.get_collections()).collections}
+        assert names == {await docs.alias_target()}  # the old one is removed
+    asyncio.run(run())
+
+
+def test_replacing_a_document_drops_its_extra_chunks(load):
+    async def run():
+        _, docs = make_documents(load)
+        await docs.sync("corpus.txt", "a")
+        await docs.put("notes.txt", "1\n\n2\n\n3")
+        assert (await docs.put("notes.txt", "only"))["status"] == "replaced"
+        assert (await served(docs))["notes.txt"] == ["only"]
+        assert await docs.delete("notes.txt") == 1
+        assert await docs.delete("notes.txt") == 0
+        assert await served(docs) == {"corpus.txt": ["a"]}
+        assert await docs.list_documents() == [{"name": "corpus.txt", "chunks": 1}]
+    asyncio.run(run())
+
+
+def test_listing_skips_deleted_documents_qdrant_still_counts(load, monkeypatch):
+    async def run():
+        documents, docs = make_documents(load)
+        await docs.sync("corpus.txt", "a")
+
+        async def facet(*args, **kwargs):
+            return models.FacetResponse(hits=[
+                models.FacetValueHit(value="corpus.txt", count=1), models.FacetValueHit(value="gone.txt", count=0),
+            ])
+
+        monkeypatch.setattr(docs.qdrant, "facet", facet)
+        assert await docs.list_documents() == [{"name": "corpus.txt", "chunks": 1}]
+    asyncio.run(run())
+
+
+def test_documents_need_a_collection_and_the_lock(load):
+    async def run():
+        documents, docs = make_documents(load)
+        with pytest.raises(documents.NotReady):
+            await docs.put("notes.txt", "text")
+        await docs.sync("corpus.txt", "a")
+        with pytest.raises(ValueError):
+            await docs.put("notes.txt", " \n\n ")
+        async with documents.change_lock(docs.redis, wait=0):
+            with pytest.raises(documents.Busy):
+                await docs.put("notes.txt", "text", lock_wait=0.3)
+        assert (await docs.put("notes.txt", "text"))["status"] == "created"
+        assert await docs.redis.get(documents.LOCK_KEY) is None  # released
+    asyncio.run(run())
+
+
+def test_forced_rebuild_never_removes_the_served_collection(load, monkeypatch):
+    async def run():
+        _, docs = make_documents(load)
+        await docs.sync("corpus.txt", "a")
+        first = await docs.alias_target()
+        deleted = []
+        real_delete = docs.qdrant.delete_collection
+
+        async def delete_collection(name):
+            deleted.append(name)
+            return await real_delete(name)
+
+        monkeypatch.setattr(docs.qdrant, "delete_collection", delete_collection)
+        assert (await docs.sync("corpus.txt", "a", force=True)).startswith("Rebuilt")
+        forced = await docs.alias_target()
+        assert forced != first and deleted == [first]  # old one removed only after the switch
+        assert await served(docs) == {"corpus.txt": ["a"]}
+        assert (await docs.sync("corpus.txt", "a")).endswith("unchanged, 1 chunks")  # still current
+    asyncio.run(run())
+
+
+def test_rebuild_replaces_data_from_older_versions(load):
+    async def run():
+        _, docs = make_documents(load)
+        # Before aliases: a collection with the alias's name; later: chunks with no "source"
+        await docs.qdrant.create_collection(
+            docs.alias, vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE),
+        )
+        await docs.qdrant.upsert(docs.alias, points=[
+            models.PointStruct(id=0, vector=[1, 0], payload={"document": "old"}),
+        ])
+        await docs.sync("corpus.txt", "new")
+        assert await served(docs) == {"corpus.txt": ["new"]}
+    asyncio.run(run())
+
+
+def test_failed_rebuild_keeps_serving_old_data(load):
+    async def run():
+        _, docs = make_documents(load)
+        await docs.sync("corpus.txt", "old")
+
+        async def broken(texts):
+            if "second" in texts:
+                raise RuntimeError("encoder down")
+            return [[1.0, 0.0] for _ in texts], "new-model"
+
+        docs.encode = broken
+        with pytest.raises(RuntimeError):
+            await docs.sync("corpus.txt", "first\n\nsecond")
+        assert await served(docs) == {"corpus.txt": ["old"]}
+        assert len((await docs.qdrant.get_collections()).collections) == 1  # half-built one removed
+    asyncio.run(run())
+
+
+@pytest.fixture
+def docs_gateway(gateway, load, monkeypatch):
+    documents = gateway.documents
+    docs = documents.Documents(
+        AsyncQdrantClient(":memory:"), gateway.redis_client, fake_encoder(), "rag_collection",
+    )
+    asyncio.run(docs.sync("corpus.txt", "corpus text"))
+    monkeypatch.setattr(gateway, "docs", docs)
+    return gateway
+
+
+def test_gateway_adds_lists_and_deletes_documents(docs_gateway):
+    client = TestClient(docs_gateway.app)
+    created = client.put("/documents/notes.txt", content="first\n\nsecond")
+    assert (created.status_code, created.json()) == (201, {"name": "notes.txt", "chunks": 2, "status": "created"})
+    assert client.put("/documents/notes.txt", content="first\n\nsecond").json()["status"] == "unchanged"
+    assert client.get("/documents").json() == {"documents": [
+        {"name": "corpus.txt", "chunks": 1}, {"name": "notes.txt", "chunks": 2},
+    ]}
+    assert client.delete("/documents/notes.txt").json() == {"name": "notes.txt", "chunks": 2, "status": "deleted"}
+    assert client.delete("/documents/notes.txt").status_code == 404
+    assert 'api_gateway_document_changes_total{action="created"} 1.0' in client.get("/metrics").text
+
+
+@pytest.mark.parametrize("name", ["..", "a/b", "-x", "_x", "x" * 129])
+def test_gateway_refuses_bad_document_names(docs_gateway, name):
+    assert TestClient(docs_gateway.app).put(f"/documents/{name}", content="text").status_code in (404, 422)
+
+
+def test_gateway_refuses_bad_document_bodies(docs_gateway, monkeypatch):
+    client = TestClient(docs_gateway.app)
+    monkeypatch.setattr(docs_gateway, "MAX_DOCUMENT_BYTES", 10)
+    assert client.put("/documents/big.txt", content="x" * 11).status_code == 413
+    assert client.put("/documents/bin.txt", content=b"\xff\xfe").status_code == 400
+    assert client.put("/documents/blank.txt", content="  ").status_code == 400
+    async def busy(*args, **kwargs):
+        raise docs_gateway.documents.Busy()
+    monkeypatch.setattr(docs_gateway.docs, "put", busy)
+    refused = client.put("/documents/a.txt", content="text")
+    assert (refused.status_code, refused.headers["retry-after"]) == (409, "5")
+
+
+def test_only_admin_keys_may_change_documents(docs_gateway, monkeypatch):
+    monkeypatch.setattr(docs_gateway.access, "API_KEYS", ["query-key"])
+    client = TestClient(docs_gateway.app)
+    query, admin = {"X-API-Key": "query-key"}, {"X-API-Key": "admin-key"}
+
+    assert client.put("/documents/a.txt", content="text").status_code == 401
+    assert client.put("/documents/a.txt", content="text", headers=query).status_code == 403  # no admin keys
+    monkeypatch.setattr(docs_gateway.access, "ADMIN_API_KEYS", ["admin-key"])
+    assert client.put("/documents/a.txt", content="text", headers=query).status_code == 403
+    assert client.delete("/documents/a.txt", headers=query).status_code == 403
+    assert client.put("/documents/a.txt", content="text", headers=admin).status_code == 201
+    assert client.get("/documents", headers=query).status_code == 200
+    assert client.get("/documents").status_code == 401
+    beat(docs_gateway.test_redis)
+    finish_with(monkeypatch, docs_gateway, {"answer": "yes"})
+    assert client.post("/query", json={"query": "hi"}, headers=admin).status_code == 200  # admins may query
+    assert 'api_gateway_rejected_total{reason="forbidden"} 3.0' in client.get("/metrics").text
 
 
 class Running:

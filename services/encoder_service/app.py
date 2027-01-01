@@ -1,4 +1,4 @@
-"""Encoder: turns text into vectors, over HTTP (/encode) and as a Redis queue worker.
+"""Encoder: turns text into vectors, over HTTP (/encode, /embed) and as a Redis queue worker.
 
 The worker embeds every query waiting in its queue, up to ENCODER_BATCH_SIZE, in one
 batch: much faster per query than one at a time, and it adds no wait when traffic is low.
@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from health import ready_response, router as health_router
 
@@ -246,3 +246,25 @@ async def encode_query(request: EncodeRequest):
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Encoding failed: {exc}") from exc
     return VectorResponse(vector=vector, dim=len(vector), model=MODEL_NAME)
+
+
+class EmbedRequest(BaseModel):
+    texts: list[str] = Field(min_length=1, max_length=256)
+
+
+class EmbedResponse(BaseModel):
+    vectors: list[list[float]]
+    dim: int
+    model: str
+
+
+@app.post("/embed", response_model=EmbedResponse)
+async def embed(request: EmbedRequest):
+    """Embed several texts in one batch, for loading documents."""
+    if not all(text.strip() for text in request.texts):
+        raise HTTPException(status_code=400, detail="Texts cannot be empty")
+    try:
+        vectors = await asyncio.to_thread(encode_batch, request.texts)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Encoding failed: {exc}") from exc
+    return EmbedResponse(vectors=vectors, dim=len(vectors[0]), model=MODEL_NAME)

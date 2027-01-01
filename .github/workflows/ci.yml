@@ -28,6 +28,7 @@ jobs:
     env:
       # Read by docker compose: runs the stack with authentication and rate limiting on
       API_KEYS: ci-smoke-test-key
+      ADMIN_API_KEYS: ci-admin-key
       RATE_LIMIT_PER_MINUTE: 30
     steps:
       - uses: actions/checkout@v7
@@ -55,6 +56,23 @@ jobs:
             -H 'Content-Type: application/json' \
             -d '{"query": "What is caching?"}' | tee response.json
           python3 -c "import json; r = json.load(open('response.json')); assert r['answer'] and r['retrieved_docs'], r"
+      - name: Refuse a document from a key that may only query
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT http://127.0.0.1:8000/documents/ci.txt \
+            -H "Authorization: Bearer $API_KEYS" --data-binary 'Zebras sleep standing up.')
+          echo "status: $code"
+          [ "$code" = 403 ]
+      - name: Add a document and get answers from it
+        run: |
+          curl -fsS -X PUT http://127.0.0.1:8000/documents/ci.txt \
+            -H "Authorization: Bearer $ADMIN_API_KEYS" \
+            --data-binary 'The zebra crossing ritual happens every Tuesday at noon.'
+          curl -fsS -X POST http://127.0.0.1:8000/query \
+            -H "Authorization: Bearer $API_KEYS" \
+            -H 'Content-Type: application/json' \
+            -d '{"query": "When is the zebra crossing ritual?"}' | tee response.json
+          python3 -c "import json; r = json.load(open('response.json')); assert r['sources'][0]['document'] == 'ci.txt', r"
+          curl -fsS -X DELETE http://127.0.0.1:8000/documents/ci.txt -H "Authorization: Bearer $ADMIN_API_KEYS"
       - name: Service logs
         if: failure()
         run: docker compose logs --no-color
