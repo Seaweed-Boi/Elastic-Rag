@@ -64,10 +64,21 @@ def ask(query: str) -> dict:
     return {
         "role": "assistant",
         "content": data.get("answer", ""),
-        "sources": data.get("retrieved_docs", []),
+        # With scores where the gateway gives them, else just the text
+        "sources": data.get("sources") or [{"text": text} for text in data.get("retrieved_docs", [])],
         "latency_ms": data.get("latency_ms"),
         "worker": data.get("answered_by"),
     }
+
+
+def source_label(number: int, source: dict) -> str:
+    """"Passage 1 · similarity 0.62 · chunk 4", with whatever the gateway reported."""
+    parts = [f"Passage {number}"]
+    if source.get("score") is not None:
+        parts.append(f"similarity {source['score']:.2f}")
+    if source.get("chunk") is not None:
+        parts.append(f"chunk {source['chunk']}")
+    return " · ".join(parts)
 
 
 def show(message: dict) -> None:
@@ -84,8 +95,8 @@ def show(message: dict) -> None:
         if sources:
             with st.expander(f"Sources ({len(sources)})"):
                 for number, source in enumerate(sources, 1):
-                    st.caption(f"Passage {number}")
-                    st.markdown(source)
+                    st.caption(source_label(number, source))
+                    st.markdown(source["text"])
         else:
             st.caption("No matching passages were found in the documents.")
         if message.get("latency_ms") is not None:

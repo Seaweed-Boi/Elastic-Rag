@@ -109,10 +109,17 @@ class QueryInput(BaseModel):
     query: str = Field(min_length=1, max_length=MAX_QUERY_CHARS)
 
 
+class Source(BaseModel):
+    text: str
+    score: float = Field(description="Cosine similarity to the question; 1 is identical")
+    chunk: int | str | None = Field(None, description="The chunk's position in the corpus")
+
+
 class FinalResponse(BaseModel):
     job_id: str
     answer: str
-    retrieved_docs: list[str]
+    retrieved_docs: list[str]  # the passages' text; `sources` adds their scores
+    sources: list[Source]
     latency_ms: float
     answered_by: str  # the LLM worker that answered (its container hostname)
 
@@ -160,6 +167,7 @@ async def run_job(text: str) -> FinalResponse:
         job_id=job_id,
         answer=result["answer"],
         retrieved_docs=result.get("retrieved_docs", []),
+        sources=result.get("sources", []),
         latency_ms=(time.monotonic() - start) * 1000,
         answered_by=result.get("worker_id", "unknown"),
     )

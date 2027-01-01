@@ -153,12 +153,19 @@ print(response.json())
   "job_id": "550e8400-e29b-41d4-a716-446655440000",
   "answer": "Caching stores frequently accessed data...",
   "retrieved_docs": ["Caching stores frequently used data in fast storage..."],
+  "sources": [
+    {"text": "Caching stores frequently used data in fast storage...", "score": 0.6412, "chunk": 5}
+  ],
   "latency_ms": 267.4,
   "answered_by": "1768c411ba32"
 }
 ```
 
-`answered_by` is the LLM worker that answered (its container's hostname).
+`sources` are the passages the answer was based on, best match first. `score` is the
+passage's cosine similarity to the question (1 is identical; passages below
+`SCORE_THRESHOLD` are left out), and `chunk` is its position in the corpus.
+`retrieved_docs` holds the same passages' text only. `answered_by` is the LLM worker that
+answered (its container's hostname).
 
 With `API_KEYS` set, send a key: `-H "Authorization: Bearer <key>"` (or `-H "X-API-Key: <key>"`).
 
