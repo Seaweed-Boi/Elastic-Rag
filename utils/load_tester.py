@@ -2,6 +2,9 @@
 
     python utils/load_tester.py --concurrency 200 --duration 30 --processes 4
 
+If the gateway has API_KEYS set, pass one with --api-key (or CLIENT_API_KEY), and raise or
+turn off RATE_LIMIT_PER_MINUTE: all these clients share one key, so they share its limit.
+
 One Python process tops out at a few hundred requests per second; past that it measures
 itself, not the system. Spread the clients over more processes (--processes) until the
 throughput stops rising.
@@ -46,11 +49,13 @@ def percentile(sorted_ms: list[float], p: int) -> float:
     return statistics.quantiles(sorted_ms, n=100, method="inclusive")[p - 1]
 
 
-async def run_clients(url: str, concurrency: int, duration: float) -> tuple[list[float], Counter]:
+async def run_clients(url: str, concurrency: int, duration: float,
+                      api_key: str) -> tuple[list[float], Counter]:
     latencies: list[float] = []
     outcomes: Counter = Counter()
     limits = httpx.Limits(max_connections=concurrency)
-    async with httpx.AsyncClient(timeout=70, limits=limits) as client:
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    async with httpx.AsyncClient(timeout=70, limits=limits, headers=headers) as client:
         end = time.monotonic() + duration
         await asyncio.gather(*(
             client_loop(client, url, end, i, latencies, outcomes) for i in range(concurrency)
@@ -58,15 +63,15 @@ async def run_clients(url: str, concurrency: int, duration: float) -> tuple[list
     return latencies, outcomes
 
 
-def run_process(args: tuple[str, int, float]) -> tuple[list[float], Counter]:
+def run_process(args: tuple[str, int, float, str]) -> tuple[list[float], Counter]:
     return asyncio.run(run_clients(*args))
 
 
-def run(url: str, concurrency: int, duration: float, processes: int) -> None:
+def run(url: str, concurrency: int, duration: float, processes: int, api_key: str = "") -> None:
     shares = [concurrency // processes + (i < concurrency % processes) for i in range(processes)]
     started = time.monotonic()
     with multiprocessing.Pool(processes) as pool:
-        results = pool.map(run_process, [(url, share, duration) for share in shares if share])
+        results = pool.map(run_process, [(url, share, duration, api_key) for share in shares if share])
     elapsed = time.monotonic() - started
     latencies = [ms for result_latencies, _ in results for ms in result_latencies]
     outcomes = sum((result_outcomes for _, result_outcomes in results), Counter())
@@ -87,8 +92,11 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=int(os.getenv("LT_CONCURRENCY", "50")))
     parser.add_argument("--duration", type=float, default=float(os.getenv("LT_DURATION", "30")))
     parser.add_argument("--processes", type=int, default=int(os.getenv("LT_PROCESSES", "1")))
+    parser.add_argument("--api-key", default=os.getenv("CLIENT_API_KEY", ""),
+                        help="one of the gateway's API_KEYS, if it has any")
     args = parser.parse_args()
-    run(args.url, args.concurrency, args.duration, max(1, min(args.processes, args.concurrency)))
+    processes = max(1, min(args.processes, args.concurrency))
+    run(args.url, args.concurrency, args.duration, processes, args.api_key)
 
 
 if __name__ == "__main__":
