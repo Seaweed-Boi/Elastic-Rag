@@ -29,8 +29,9 @@ METRICS_PORT = int(os.getenv("METRICS_PORT", "9100"))
 QUEUE_IN = "job:retriever_in"
 # Jobs being worked on stay here until done, so a crash doesn't lose them
 PROCESSING = f"{QUEUE_IN}:processing:{os.getenv('WORKER_ID') or socket.gethostname()}"
-LLM_QUEUE_PREFIX = "job:llm_in"
-ALIVE_PREFIX = "llm:alive"
+LLM_QUEUE = "job:llm_in"  # shared by every LLM worker
+LLM_WORKERS = "llm:workers"  # worker ids, scored by their last heartbeat
+HEARTBEAT_TTL = 10
 BLOCK_SECONDS = 5
 RESULT_TTL = 300
 HEARTBEAT_FILE = Path("/tmp/heartbeat")  # checked by the Compose health check
@@ -97,15 +98,8 @@ def build_prompt(query: str, documents: list[str]) -> str:
     )
 
 
-def pick_live_replica(r: redis.Redis, chosen: int) -> int:
-    """Keep the gateway's choice unless that worker has stopped sending heartbeats."""
-    if r.exists(f"{ALIVE_PREFIX}:{chosen}"):
-        return chosen
-    alive = sorted(int(key.rsplit(":", 1)[1]) for key in r.scan_iter(f"{ALIVE_PREFIX}:*"))
-    if not alive:
-        raise RuntimeError("No LLM workers are available")
-    print(f"LLM worker {chosen} is down, rerouting to {alive[0]}")
-    return alive[0]
+def live_llm_workers(r: redis.Redis) -> int:
+    return r.zcount(LLM_WORKERS, time.time() - HEARTBEAT_TTL, "+inf")
 
 
 def handle_job(r: redis.Redis, qdrant: QdrantClient, raw: str) -> None:
@@ -121,18 +115,18 @@ def handle_job(r: redis.Redis, qdrant: QdrantClient, raw: str) -> None:
     try:
         documents = retrieve(qdrant, job["vector"])
         print(f"[{job_id}] Found {len(documents)} chunks")
-        replica = pick_live_replica(r, job["replica_index"])
+        # Fail now rather than leave the job queued until the gateway gives up
+        if not live_llm_workers(r):
+            raise RuntimeError("No LLM workers are available")
         output = {
             "job_id": job_id,
             "prompt": build_prompt(job["query"], documents),
             "retrieved_docs": documents,
-            "replica_index": replica,
             "deadline": job.get("deadline"),
             "created_at": job.get("created_at"),
             "reply_to": job.get("reply_to"),
         }
-        # Each LLM worker has its own queue
-        r.rpush(f"{LLM_QUEUE_PREFIX}:{replica}", json.dumps(output))
+        r.rpush(LLM_QUEUE, json.dumps(output))
         jobs_total.labels(STAGE, "done").inc()
     except Exception as exc:
         print(f"[{job_id}] Retrieval failed: {exc}")

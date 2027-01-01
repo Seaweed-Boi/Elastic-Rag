@@ -1,6 +1,7 @@
 """HTTP side of the LLM generator: health checks and a direct /generate endpoint."""
 import asyncio
 import os
+import socket
 import time
 
 import httpx
@@ -15,7 +16,10 @@ from health import ready_response, router as health_router  # noqa: E402
 import llm_client  # noqa: E402  (reads its settings at import time)
 from llm_client import LLMError, generate  # noqa: E402
 
-REPLICA_INDEX = int(os.getenv("REPLICA_INDEX", "0"))
+# Same id as the queue worker in this container (see worker.py)
+WORKER_ID = os.getenv("WORKER_ID") or socket.gethostname()
+WORKERS = "llm:workers"
+HEARTBEAT_TTL = 10
 READY_TIMEOUT = 2
 redis_client = redis.Redis(
     host=os.getenv("REDIS_HOST", "redis"), port=int(os.getenv("REDIS_PORT", "6379")),
@@ -43,13 +47,12 @@ async def ready():
     # The queue worker runs in its own process and refreshes this key while it is up
     try:
         # A time limit for the whole check: the client retries a failed connection
-        beating = await asyncio.wait_for(
-            redis_client.exists(f"llm:alive:{REPLICA_INDEX}"), READY_TIMEOUT
-        )
+        last_beat = await asyncio.wait_for(redis_client.zscore(WORKERS, WORKER_ID), READY_TIMEOUT)
         checks["redis"] = {"status": "ok"}
-        checks["queue_worker"] = (
-            {"status": "ok"} if beating else {"status": "down", "error": "no heartbeat"}
-        )
+        if last_beat and time.time() - last_beat < HEARTBEAT_TTL:
+            checks["queue_worker"] = {"status": "ok", "id": WORKER_ID}
+        else:
+            checks["queue_worker"] = {"status": "down", "id": WORKER_ID, "error": "no heartbeat"}
     except Exception as exc:
         checks["redis"] = {"status": "down", "error": str(exc) or "no answer in time"}
     # A real API isn't called here: health checks would spend tokens and rate limit

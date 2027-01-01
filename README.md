@@ -7,7 +7,7 @@ A high-performance **Retrieval-Augmented Generation (RAG)** system with microser
 - **Microservices Architecture**: Modular design with independent services (API Gateway, Encoder, Retriever, LLM Generator)
 - **Vector Search**: Qdrant-powered semantic search for document retrieval
 - **Message Queue**: Redis-based asynchronous job processing
-- **Load Balancing**: Least-connections distribution across live LLM worker replicas
+- **Elastic LLM workers**: Scale with `docker compose up --scale llm_generator=N`, even under load. Workers share one queue, register themselves, and pick up each other's jobs if one dies
 - **Monitoring**: Real-time metrics collection with Prometheus
 - **Load Testing**: Locust integration for performance testing
 - **Containerized**: Full Docker Compose orchestration
@@ -18,20 +18,23 @@ A high-performance **Retrieval-Augmented Generation (RAG)** system with microser
 Client
   │  POST /query
   ▼
-API Gateway ──▶ Encoder ──▶ Retriever ──▶ LLM worker 1 or 2 ──▶ Mock LLM or a real LLM API
-  ▲             (vector)    (Qdrant)      (picked by gateway)
+API Gateway ──▶ Encoder ──▶ Retriever ──▶ LLM workers (any number) ──▶ Mock LLM or a real LLM API
+  ▲             (vector)    (Qdrant)      (share one queue)
   └──────────────────── answer, via Redis ────────┘
 ```
 
-Every arrow between services is a Redis queue. Each LLM worker has its own queue and
-refreshes a heartbeat key; the gateway sends each job to the live worker with the fewest
-jobs in flight. If any stage fails, the gateway returns the error straight away.
+Every arrow between services is a Redis queue. All LLM workers pull from one shared
+queue, so a worker takes a job only when it has a free slot: a busy or slow worker is
+never sent more than it can handle, and a new worker starts helping as soon as it is up.
+Each worker registers itself with a heartbeat; the gateway returns `503` if none is
+alive. If any stage fails, the gateway returns the error straight away.
 
-Jobs survive a worker crash: a worker keeps the job it is on in a "processing" list and
-puts it back in its queue when it restarts. Each job carries a deadline, the gateway's
-timeout, and every stage drops jobs past it, so no work is spent on requests nobody is
-waiting for. If the LLM worker the gateway picked stops sending heartbeats, the
-retriever hands the job to another live worker.
+Jobs survive a worker crash: a worker keeps the jobs it is on in its own "processing"
+list. It puts them back in the queue when it restarts, and if it never comes back, the
+other LLM workers put them back once its heartbeats stop (after 10 seconds). A worker
+that is stopped or scaled down finishes its jobs first. Each job carries a deadline, the
+gateway's timeout, and every stage drops jobs past it, so no work is spent on requests
+nobody is waiting for.
 
 Each stage works on many jobs at once. Every LLM worker runs `LLM_CONCURRENCY` jobs in
 parallel and the retriever `RETRIEVER_CONCURRENCY`. The encoder embeds everything
@@ -64,7 +67,7 @@ This will start:
 - **API Gateway** (port 8000) - Main entry point
 - **Encoder Service** - Text encoding
 - **Retriever Service** - Vector search
-- **LLM Generator** (2 replicas) - Answer generation
+- **LLM Generator** (2 replicas by default) - Answer generation
 - **Mock LLM** (port 8888) - Simulated LLM
 - **Prometheus** (port 9090) - Metrics collection
 - **Ingest** - One-shot job that loads `data/corpus.txt` if it changed, then exits
@@ -91,7 +94,7 @@ passes, `503` otherwise:
 |---------|-----------------|
 | API gateway (`:8000`) | Redis answers; the task that delivers results is running |
 | Encoder (`:8001`) | Redis answers; the embedding model has loaded; the queue worker is running |
-| LLM workers | This replica's worker is sending heartbeats; the mock LLM is up (a real LLM API isn't called, to avoid spending tokens) |
+| LLM workers | This container's queue worker is sending heartbeats; the mock LLM is up (a real LLM API isn't called, to avoid spending tokens) |
 
 ```bash
 curl localhost:8000/ready
@@ -149,9 +152,11 @@ print(response.json())
   "answer": "Caching stores frequently accessed data...",
   "retrieved_docs": ["Caching stores frequently used data in fast storage..."],
   "latency_ms": 267.4,
-  "selected_replica": "replica-1"
+  "answered_by": "1768c411ba32"
 }
 ```
+
+`answered_by` is the LLM worker that answered (its container's hostname).
 
 **Errors:** `502` a pipeline stage failed (see `detail`), `503` Redis or all LLM workers are down, `504` timed out.
 
@@ -265,17 +270,23 @@ Set these in `.env` (see `.env.example`):
 | `LLM_CONCURRENCY` | `4` | Jobs each LLM worker runs at once. Raise it as far as your LLM API's rate limit allows |
 | `RETRIEVER_CONCURRENCY` | `4` | Jobs the retriever runs at once |
 | `ENCODER_BATCH_SIZE` | `32` | Most queries the encoder embeds in one batch |
+| `LLM_REPLICAS` | `2` | LLM workers started by `docker compose up` |
 
 ### Scaling Workers
 
-In `docker-compose.yml`, add another worker and raise `LLM_REPLICAS` on `api_gateway`:
-```yaml
-llm_generator_3:
-  <<: *llm_generator
-  environment:
-    <<: *llm_env
-    REPLICA_INDEX: 2
+Change the number of LLM workers at any time, even under load:
+```bash
+docker compose up -d --scale llm_generator=4 --no-recreate   # or set LLM_REPLICAS=4 in .env
 ```
+New workers register themselves and start taking jobs as soon as they are up; Prometheus
+finds them within 15 seconds. When scaling down, each removed worker finishes the jobs it
+is on (it has up to 30 seconds) and unregisters; anything it couldn't finish goes back
+in the queue for the others. `rag_llm_workers` on the gateway's `/metrics` shows how many
+are alive.
+
+Each worker runs `LLM_CONCURRENCY` jobs at once, so the pipeline can have
+`replicas × LLM_CONCURRENCY` LLM calls in flight. With a real LLM API, keep that within
+its rate limit.
 
 ## 📁 Project Structure
 
@@ -320,7 +331,7 @@ docker compose up -d --build
 # Its /ready response says which check fails
 curl localhost:8000/ready   # gateway
 curl localhost:8001/ready   # encoder
-docker compose exec llm_generator_1 curl -s localhost:8000/ready
+docker compose exec --index 1 llm_generator curl -s localhost:8000/ready   # each replica
 ```
 
 ### Redis Connection Issues
@@ -364,6 +375,13 @@ With the mock LLM, which takes about 120 ms per answer, and 2 LLM workers:
 | `LLM_CONCURRENCY=16` | 50 | 275 req/s | 180 ms | 234 ms |
 | | 200 | 275 req/s | 715 ms | 769 ms |
 | | 500 | 278 req/s | 1.5 s | 7.7 s |
+
+Adding LLM workers scales throughput linearly (defaults, 100 clients):
+
+| LLM workers | Throughput | p50 latency | p99 latency |
+|---|---|---|---|
+| 2 | 68 req/s | 1.4 s | 1.5 s |
+| 4 | 139 req/s | 713 ms | 758 ms |
 
 No request failed in any of these runs. Past saturation, extra clients wait in the queues
 instead of failing. At 275 req/s the LLM stage is the limit: the encoder (batches of
