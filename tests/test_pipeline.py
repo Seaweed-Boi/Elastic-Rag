@@ -55,11 +55,15 @@ def test_gateway_without_live_workers_returns_503(gateway):
 
 def test_gateway_queues_the_job_and_reports_who_answered(gateway, monkeypatch):
     beat(gateway.test_redis)
-    finish_with(monkeypatch, gateway, {"answer": "yes", "retrieved_docs": ["doc"], "worker_id": "w1"})
+    source = {"text": "doc", "score": 0.82, "chunk": 4}
+    finish_with(monkeypatch, gateway, {
+        "answer": "yes", "retrieved_docs": ["doc"], "sources": [source], "worker_id": "w1",
+    })
     response = TestClient(gateway.app).post("/query", json={"query": "hi"})
     assert response.status_code == 200
     assert response.json()["answered_by"] == "w1"
     assert response.json()["retrieved_docs"] == ["doc"]
+    assert response.json()["sources"] == [source]
     job = json.loads(gateway.test_redis.lpop("job:encoder_in"))
     assert job["query"] == "hi"
     assert job["deadline"] > time.time() >= job["created_at"]
@@ -215,6 +219,8 @@ def test_retriever_builds_the_prompt_for_the_shared_llm_queue(load):
     out = json.loads(r.lpop("job:llm_in"))
     assert out["reply_to"] == REPLIES
     assert out["retrieved_docs"] == ["relevant"]
+    # "unrelated" is below SCORE_THRESHOLD; chunk is the position ingestion gave it
+    assert out["sources"] == [{"text": "relevant", "score": 1.0, "chunk": 0}]
     assert "relevant" in out["prompt"] and out["prompt"].endswith("q?")
     assert out["deadline"] == deadline
 
@@ -380,6 +386,23 @@ def test_retriever_reports_missing_collection(load):
     job = {"job_id": "a", "query": "q?", "vector": [1, 0], "reply_to": REPLIES}
     worker.handle_job(r, QdrantClient(":memory:"), json.dumps(job))
     assert "Run the ingestion" in result_of(r)["error"]
+
+
+def test_llm_worker_passes_the_sources_on_with_the_answer(load, monkeypatch):
+    worker = load("services/llm_generator", "worker")
+    r = fakeredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(worker, "generate", lambda prompt, job_id, deadline: "the answer")
+    sources = [{"text": "doc", "score": 0.7, "chunk": 2}]
+    job = {"job_id": "a", "prompt": "p", "retrieved_docs": ["doc"], "sources": sources, "reply_to": REPLIES}
+    worker.handle_job(r, json.dumps(job))
+    result = result_of(r)
+    assert (result["answer"], result["retrieved_docs"], result["sources"]) == ("the answer", ["doc"], sources)
+
+
+def test_gateway_answers_without_sources_from_older_workers(gateway, monkeypatch):
+    beat(gateway.test_redis)
+    finish_with(monkeypatch, gateway, {"answer": "yes", "retrieved_docs": ["doc"]})
+    assert TestClient(gateway.app).post("/query", json={"query": "hi"}).json()["sources"] == []
 
 
 def test_llm_worker_reports_failures_as_errors(load, monkeypatch):

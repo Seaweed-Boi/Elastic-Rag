@@ -63,7 +63,12 @@ def expired(job: dict) -> bool:
     return time.time() > job.get("deadline", float("inf"))
 
 
-def retrieve(qdrant: QdrantClient, vector: list[float]) -> list[str]:
+def retrieve(qdrant: QdrantClient, vector: list[float]) -> list[dict]:
+    """The best-matching chunks, best first: their text, similarity score and position.
+
+    The score is the cosine similarity to the question (1 is identical). The position is
+    the chunk's number in the corpus, which ingestion uses as its id.
+    """
     try:
         hits = qdrant.query_points(
             collection_name=QDRANT_COLLECTION,
@@ -79,7 +84,10 @@ def retrieve(qdrant: QdrantClient, vector: list[float]) -> list[str]:
                 f"Collection '{QDRANT_COLLECTION}' doesn't exist. Run the ingestion first."
             ) from None
         raise
-    return [hit.payload["document"] for hit in hits]
+    return [
+        {"text": hit.payload["document"], "score": round(hit.score, 4), "chunk": hit.id}
+        for hit in hits
+    ]
 
 
 def _is_alias(qdrant: QdrantClient) -> bool:
@@ -113,7 +121,8 @@ def handle_job(r: redis.Redis, qdrant: QdrantClient, raw: str) -> None:
         return
     start = time.monotonic()
     try:
-        documents = retrieve(qdrant, job["vector"])
+        sources = retrieve(qdrant, job["vector"])
+        documents = [source["text"] for source in sources]
         print(f"[{job_id}] Found {len(documents)} chunks")
         # Fail now rather than leave the job queued until the gateway gives up
         if not live_llm_workers(r):
@@ -122,6 +131,7 @@ def handle_job(r: redis.Redis, qdrant: QdrantClient, raw: str) -> None:
             "job_id": job_id,
             "prompt": build_prompt(job["query"], documents),
             "retrieved_docs": documents,
+            "sources": sources,
             "deadline": job.get("deadline"),
             "created_at": job.get("created_at"),
             "reply_to": job.get("reply_to"),

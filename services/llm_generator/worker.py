@@ -115,6 +115,7 @@ def handle_job(r: redis.Redis, raw: str) -> None:
         result = {
             "answer": generate(job["prompt"], job_id, deadline),
             "retrieved_docs": job.get("retrieved_docs", []),
+            "sources": job.get("sources", []),
         }
         outcome = "done"
         print(f"[{job_id}] Answered in {time.monotonic() - start:.2f}s")
