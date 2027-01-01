@@ -6,6 +6,7 @@ A high-performance **Retrieval-Augmented Generation (RAG)** system with microser
 
 - **Microservices Architecture**: Modular design with independent services (API Gateway, Encoder, Retriever, LLM Generator)
 - **Vector Search**: Qdrant-powered semantic search for document retrieval
+- **Documents API**: Add, replace and delete documents while the system runs (`PUT /documents/<name>`), no reload needed
 - **Message Queue**: Redis-based asynchronous job processing
 - **Elastic LLM workers**: Scale with `docker compose up --scale llm_generator=N`, even under load. Workers share one queue, register themselves, and pick up each other's jobs if one dies
 - **Monitoring**: Real-time metrics collection with Prometheus
@@ -108,15 +109,34 @@ can work. The encoder is allowed up to 10 minutes on the first start, to downloa
 model; ingestion waits for it.
 
 ### 4. Use Your Own Documents
-The repo includes a small sample corpus. Replace `data/corpus.txt` with your own text
-(paragraphs separated by blank lines), then reload it:
+Add documents through the gateway while everything runs: the body is the document's text
+(UTF-8, paragraphs separated by blank lines), and the URL names it.
+```bash
+curl -X PUT --data-binary @notes.txt http://localhost:8000/documents/notes.txt
+# {"name":"notes.txt","chunks":12,"status":"created"}
+
+curl http://localhost:8000/documents                       # every document, with its chunk count
+curl -X DELETE http://localhost:8000/documents/notes.txt   # remove it
+```
+Sending a document with a name that already exists replaces it (`"status":"replaced"`, or
+`"unchanged"` if its text is the same). The answer to the next query already uses it. Names
+may contain letters, digits, spaces, `.`, `-` and `_`, and documents may be up to 1 MiB
+(`MAX_DOCUMENT_BYTES`). While one change is being made, another waits for it, or gets
+`409` after 10 seconds. With API keys on, only keys in `ADMIN_API_KEYS` may change documents
+(see [Authentication and Rate Limiting](#authentication-and-rate-limiting)).
+
+The repo also includes a small sample corpus, `data/corpus.txt`, which the ingest job
+loads on every start as the document `corpus.txt`. To change it, edit the file and run:
 ```bash
 docker compose run --rm ingest
 ```
-Ingestion loads the documents into a new collection and then switches the
-`rag_collection` alias to it in one step, so queries keep working during a reload. If
-neither the corpus nor the embedding model changed, it does nothing; to reload anyway,
-run `INGEST_FORCE=1 docker compose run --rm ingest`.
+An unchanged corpus is left as it is, and documents added through the API stay. Deleting
+`corpus.txt` through the API lasts only until the ingest job runs again.
+
+If you change the embedding model, the ingest job embeds every document again, from the
+text stored in Qdrant, into a new collection, then switches the `rag_collection` alias to
+it in one step, so queries keep working meanwhile. Until it has run, document changes are
+refused with `409`. To rebuild anyway, run `INGEST_FORCE=1 docker compose run --rm ingest`.
 
 ### 5. Use a Real LLM
 By default, a mock LLM answers by quoting the most relevant retrieved passage (or a
@@ -154,7 +174,8 @@ print(response.json())
   "answer": "Caching stores frequently accessed data...",
   "retrieved_docs": ["Caching stores frequently used data in fast storage..."],
   "sources": [
-    {"text": "Caching stores frequently used data in fast storage...", "score": 0.6412, "chunk": 5}
+    {"text": "Caching stores frequently used data in fast storage...", "score": 0.6412,
+     "document": "corpus.txt", "chunk": 5}
   ],
   "latency_ms": 267.4,
   "answered_by": "1768c411ba32"
@@ -163,7 +184,8 @@ print(response.json())
 
 `sources` are the passages the answer was based on, best match first. `score` is the
 passage's cosine similarity to the question (1 is identical; passages below
-`SCORE_THRESHOLD` are left out), and `chunk` is its position in the corpus.
+`SCORE_THRESHOLD` are left out), `document` is the name of the document it comes from,
+and `chunk` is its position in that document.
 `retrieved_docs` holds the same passages' text only. `answered_by` is the LLM worker that
 answered (its container's hostname).
 
@@ -296,12 +318,14 @@ Set these in `.env` (see `.env.example`):
 | `LLM_API_KEY` | empty | API key |
 | `LLM_MODEL` | empty | Model name |
 | `SCORE_THRESHOLD` | `0.3` | Minimum similarity for a chunk to be used |
-| `INGEST_FORCE` | empty | Set to `1` to reload the corpus even if it hasn't changed |
+| `INGEST_FORCE` | empty | Set to `1` to rebuild the collection even if the model hasn't changed |
+| `MAX_DOCUMENT_BYTES` | `1048576` | Largest document `PUT /documents/<name>` accepts |
 | `LLM_CONCURRENCY` | `4` | Jobs each LLM worker runs at once. Raise it as far as your LLM API's rate limit allows |
 | `RETRIEVER_CONCURRENCY` | `4` | Jobs the retriever runs at once |
 | `ENCODER_BATCH_SIZE` | `32` | Most queries the encoder embeds in one batch |
 | `LLM_REPLICAS` | `2` | LLM workers started by `docker compose up` |
 | `API_KEYS` | empty (no auth) | Comma-separated API keys accepted by the gateway |
+| `ADMIN_API_KEYS` | empty | Keys that may also add, replace and delete documents |
 | `RATE_LIMIT_PER_MINUTE` | `0` (no limit) | Queries each client may make in any 60 seconds |
 | `CLIENT_API_KEY` | empty | The key the chat UI, Locust and `load_tester.py` send |
 
@@ -313,20 +337,26 @@ spends API credits. Generate a key per client with `openssl rand -hex 32`, then 
 
 ```bash
 API_KEYS=<key for the chat UI>,<key for another client>   # comma-separated
+ADMIN_API_KEYS=<key for whoever manages the documents>   # optional
 RATE_LIMIT_PER_MINUTE=60                                  # queries per client in any 60 s
 CLIENT_API_KEY=<key for the chat UI>                      # sent by the chat UI and Locust
 ```
 
 Then `docker compose up -d` again. Clients send a key as `Authorization: Bearer <key>` or
-`X-API-Key: <key>`; a missing or wrong key gets `401`. Only `/query` needs a key: `/live`,
-`/ready` and `/metrics` stay open for health checks and Prometheus.
+`X-API-Key: <key>`; a missing or wrong key gets `401`. `/query` and `GET /documents` accept
+a key of either kind. Adding, replacing and deleting documents needs a key from
+`ADMIN_API_KEYS`; any other key gets `403`, so with no admin keys set nobody can change
+documents through the API. `/live`, `/ready` and `/metrics` need no key, for health checks
+and Prometheus. With neither `API_KEYS` nor `ADMIN_API_KEYS` set, everything is open,
+document changes included.
 
 The rate limit counts each client's queries over a sliding 60-second window. A client is
 its API key, or its IP address when no keys are set; behind a proxy every client shares
 the proxy's IP, so use keys there. Over the limit, the gateway answers `429` with a
 `Retry-After` header, and refused queries don't count against the limit. Counts are kept
 in Redis (as a hash of the key, never the key itself). The gateway's `/metrics` counts
-refusals in `api_gateway_rejected_total{reason="unauthorized"|"rate_limited"}`.
+refusals in `api_gateway_rejected_total{reason="unauthorized"|"forbidden"|"rate_limited"}`.
+Document changes aren't rate limited.
 
 To rotate a key, add the new one to `API_KEYS`, move clients to it, then remove the old one.
 
@@ -355,7 +385,7 @@ Elastic-Rag/
 ├── data/
 │   └── corpus.txt              # RAG knowledge base
 ├── services/
-│   ├── api_gateway/           # Entry point service
+│   ├── api_gateway/           # Entry point service, documents API and ingest job
 │   ├── encoder_service/       # Text encoding
 │   ├── retriever_service/     # Vector search
 │   ├── llm_generator/         # Answer generation workers
@@ -369,7 +399,6 @@ Elastic-Rag/
 │   └── grafana/               # Dashboard and its provisioning
 ├── tests/                     # Unit tests
 └── utils/
-    ├── ingestion.py           # Data ingestion script
     └── load_tester.py         # Testing utilities
 ```
 

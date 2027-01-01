@@ -64,10 +64,11 @@ def expired(job: dict) -> bool:
 
 
 def retrieve(qdrant: QdrantClient, vector: list[float]) -> list[dict]:
-    """The best-matching chunks, best first: their text, similarity score and position.
+    """The best-matching chunks, best first: their text, similarity score and origin.
 
-    The score is the cosine similarity to the question (1 is identical). The position is
-    the chunk's number in the corpus, which ingestion uses as its id.
+    The score is the cosine similarity to the question (1 is identical). The origin is the
+    document's name and the chunk's position in it; data loaded by older versions has no
+    name, and its id is the position.
     """
     try:
         hits = qdrant.query_points(
@@ -85,7 +86,12 @@ def retrieve(qdrant: QdrantClient, vector: list[float]) -> list[dict]:
             ) from None
         raise
     return [
-        {"text": hit.payload["document"], "score": round(hit.score, 4), "chunk": hit.id}
+        {
+            "text": hit.payload["document"],
+            "score": round(hit.score, 4),
+            "document": hit.payload.get("source"),
+            "chunk": hit.payload.get("chunk", hit.id),
+        }
         for hit in hits
     ]
 

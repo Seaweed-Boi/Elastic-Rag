@@ -1,4 +1,5 @@
-# Keep in step with qdrant-client in services/retriever_service/requirements.txt
+# Keep in step with qdrant-client in services/retriever_service/requirements.txt and
+# services/api_gateway/requirements.txt
 FROM qdrant/qdrant:v1.20.4
 
 USER root
