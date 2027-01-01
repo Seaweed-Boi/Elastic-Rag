@@ -1,0 +1,9 @@
+# Loads every dashboard in /etc/grafana/dashboards (rag-optimizer/grafana/dashboards)
+apiVersion: 1
+providers:
+  - name: elastic-rag
+    folder: Elastic RAG
+    type: file
+    allowUiUpdates: false  # edit the JSON files instead, so changes are kept in the repo
+    options:
+      path: /etc/grafana/dashboards

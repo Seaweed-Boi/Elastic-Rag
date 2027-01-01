@@ -237,6 +237,23 @@ rag_queue_length
 rate(rag_encoder_batch_size_sum[30s]) / rate(rag_encoder_batch_size_count[30s])
 ```
 
+### Grafana Dashboard
+```bash
+docker compose --profile dashboard up -d   # http://localhost:3000/d/elastic-rag
+```
+A ready-made dashboard over the metrics above, refreshed every 5 seconds:
+
+- **Overview:** answered queries per second, share failed, p95 latency, live LLM workers, and queries in progress
+- **Traffic:** queries by result, and p50/p95/p99 latency
+- **Pipeline stages:** how long jobs wait before each stage (the bottleneck is where this jumps), time per job, jobs by outcome, queue lengths, and encoder batch size
+- **LLM workers and access:** answers per worker, and queries refused for a bad API key or the rate limit
+
+Anyone who can open the page can view it. To change settings, sign in as `admin` with
+`GRAFANA_ADMIN_PASSWORD` (default `admin`; set it in `.env` if others can reach Grafana).
+The dashboard is provisioned from `rag-optimizer/grafana/dashboards/elastic-rag.json` and
+can't be saved from the UI: to change it, edit a copy in Grafana and export its JSON over
+that file. Grafana reloads the file within about 10 seconds.
+
 ### Load Testing from the Command Line
 ```bash
 pip install httpx
@@ -347,8 +364,9 @@ Elastic-Rag/
 │   ├── streamlit_app/         # Chat UI
 │   ├── locust/
 │   │   └── locustfile.py      # Load test scenarios
-│   └── prometheus/
-│       └── prometheus.yml      # Metrics config
+│   ├── prometheus/
+│   │   └── prometheus.yml      # Metrics config
+│   └── grafana/               # Dashboard and its provisioning
 ├── tests/                     # Unit tests
 └── utils/
     ├── ingestion.py           # Data ingestion script
