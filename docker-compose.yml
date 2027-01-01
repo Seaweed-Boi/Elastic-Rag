@@ -40,6 +40,9 @@ services:
 
   mock_llm:
     build: ./services/mock_llm
+    environment:
+      # Seconds per word of a streamed answer, to watch it being written (e.g. 0.05)
+      MOCK_STREAM_WORD_SECONDS: ${MOCK_STREAM_WORD_SECONDS:-}
     ports:
       - "127.0.0.1:8888:8000"
     healthcheck:

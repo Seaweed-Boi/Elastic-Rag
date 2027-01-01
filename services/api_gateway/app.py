@@ -4,6 +4,10 @@ Each job names this gateway's reply list. One background task waits on that list
 hands each result to the request waiting for it, so waiting requests cost no Redis
 connections and no polling.
 
+/query returns the whole answer at once. /query/stream sends it as server-sent events
+while the LLM writes it: "start" (the sources), "delta" (each piece of the answer), then
+"done" or "error". If the client leaves, the gateway tells the LLM worker to stop.
+
 It also manages the documents queries are answered from, under /documents (see
 documents.py).
 """
@@ -12,12 +16,14 @@ import json
 import os
 import time
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import anyio
 import httpx
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Path, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from pydantic import BaseModel, ConfigDict, Field
 from qdrant_client import AsyncQdrantClient
@@ -48,6 +54,10 @@ HEARTBEAT_TTL = 10
 
 REPLY_QUEUE = f"gateway:replies:{uuid.uuid4().hex}"
 REPLY_BLOCK_SECONDS = 5
+REPLY_BATCH = 100  # replies taken at once when several are waiting
+CANCEL_PREFIX = "job:cancel:"  # tells the LLM worker nobody waits for the job any more
+CANCEL_TTL = 120
+KEEPALIVE_SECONDS = 15  # a comment sent on a quiet stream, so proxies keep it open
 REDIS_MAX_CONNECTIONS = int(os.getenv("REDIS_MAX_CONNECTIONS", "100"))
 READY_TIMEOUT = 2
 
@@ -67,8 +77,9 @@ docs = documents.Documents(
     QDRANT_COLLECTION,
 )
 
-# Requests waiting for their result, by job id
-pending: dict[str, asyncio.Future] = {}
+# Requests waiting for their result, by job id: a future for the final result, or for a
+# stream, a queue that gets every message
+pending: dict[str, asyncio.Future | asyncio.Queue] = {}
 
 # The task that hands results to waiting requests; without it every query times out
 listener: asyncio.Task | None = None
@@ -78,12 +89,14 @@ def deliver(raw: str) -> None:
     """Hand a result to the request waiting for it. Late results are ignored."""
     try:
         result = json.loads(raw)
-        future = pending.get(result["job_id"])
+        waiting = pending.get(result["job_id"])
     except (ValueError, KeyError, TypeError) as exc:
         print(f"Ignoring malformed reply {raw[:80]!r}: {exc}")
         return
-    if future and not future.done():
-        future.set_result(result)
+    if isinstance(waiting, asyncio.Queue):
+        waiting.put_nowait(result)
+    elif waiting and not waiting.done() and result.get("type") not in ("start", "delta"):
+        waiting.set_result(result)
 
 
 async def listen_for_replies() -> None:
@@ -97,6 +110,9 @@ async def listen_for_replies() -> None:
             item = await client.blpop(REPLY_QUEUE, timeout=REPLY_BLOCK_SECONDS)
             if item:
                 deliver(item[1])
+                # Streams send many small replies: take whatever else is waiting at once
+                for raw in await client.lpop(REPLY_QUEUE, REPLY_BATCH) or []:
+                    deliver(raw)
         except Exception as exc:  # keep listening: one bad moment must not stop every reply
             print(f"Reply listener error: {exc}")
             await asyncio.sleep(1)
@@ -122,6 +138,10 @@ query_counter = Counter("api_gateway_queries_total", "Total queries processed", 
 query_latency = Histogram(
     "api_gateway_query_latency_seconds", "Query latency in seconds",
     buckets=[0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
+)
+first_token_latency = Histogram(
+    "api_gateway_first_token_seconds", "Time until a streamed answer's first piece",
+    buckets=[0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
 )
 active_jobs = Gauge("api_gateway_active_jobs", "Number of active jobs")
 llm_workers = Gauge("rag_llm_workers", "LLM workers sending heartbeats")
@@ -164,31 +184,24 @@ async def wait_for_result(job_id: str, deadline: float) -> dict | None:
         return None
 
 
-async def run_job(text: str) -> FinalResponse:
-    start = time.monotonic()
+async def queue_job(job_id: str, text: str, stream: bool = False) -> None:
     # Wall-clock deadline, so every stage can drop the job once nobody is waiting for it
     created_at = time.time()
-    deadline = created_at + QUERY_TIMEOUT
+    job = {
+        "job_id": job_id, "query": text, "deadline": created_at + QUERY_TIMEOUT,
+        "created_at": created_at, "reply_to": REPLY_QUEUE,
+    }
+    if stream:
+        job["stream"] = True
+    await redis_client.rpush(ENCODER_QUEUE, json.dumps(job))
+
+
+async def require_llm_workers() -> None:
     if not await live_llm_workers():
         raise HTTPException(status_code=503, detail="No LLM workers are available")
 
-    job_id = str(uuid.uuid4())
-    # Registered before the job is queued, so even an instant result finds its request
-    pending[job_id] = asyncio.get_running_loop().create_future()
-    try:
-        job = {
-            "job_id": job_id, "query": text,
-            "deadline": deadline, "created_at": created_at, "reply_to": REPLY_QUEUE,
-        }
-        await redis_client.rpush(ENCODER_QUEUE, json.dumps(job))
-        result = await wait_for_result(job_id, start + QUERY_TIMEOUT)
-    finally:
-        pending.pop(job_id, None)
 
-    if result is None:
-        raise HTTPException(status_code=504, detail="Job timed out before completion")
-    if result.get("error"):
-        raise HTTPException(status_code=502, detail=result["error"])
+def final_response(job_id: str, result: dict, start: float) -> FinalResponse:
     return FinalResponse(
         job_id=job_id,
         answer=result["answer"],
@@ -197,6 +210,91 @@ async def run_job(text: str) -> FinalResponse:
         latency_ms=(time.monotonic() - start) * 1000,
         answered_by=result.get("worker_id", "unknown"),
     )
+
+
+async def run_job(text: str) -> FinalResponse:
+    start = time.monotonic()
+    await require_llm_workers()
+    job_id = str(uuid.uuid4())
+    # Registered before the job is queued, so even an instant result finds its request
+    pending[job_id] = asyncio.get_running_loop().create_future()
+    try:
+        await queue_job(job_id, text)
+        result = await wait_for_result(job_id, start + QUERY_TIMEOUT)
+    finally:
+        pending.pop(job_id, None)
+
+    if result is None:
+        raise HTTPException(status_code=504, detail="Job timed out before completion")
+    if result.get("error"):
+        raise HTTPException(status_code=502, detail=result["error"])
+    return final_response(job_id, result, start)
+
+
+def sse(event: str, data) -> str:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+async def stream_job(text: str) -> AsyncIterator[str]:
+    """The server-sent events of one streamed query, as the pipeline produces them."""
+    start = time.monotonic()
+    job_id = str(uuid.uuid4())
+    replies: asyncio.Queue = asyncio.Queue()
+    pending[job_id] = replies
+    status, finished = "cancelled", False  # until it ends some other way: the client left
+    active_jobs.inc()
+    try:
+        await queue_job(job_id, text, stream=True)
+        deadline = start + QUERY_TIMEOUT
+        first_piece = True
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                status = "timeout"
+                yield sse("error", {"status": 504, "detail": "Job timed out before completion"})
+                return
+            try:
+                result = await asyncio.wait_for(replies.get(), min(remaining, KEEPALIVE_SECONDS))
+            except asyncio.TimeoutError:
+                yield ": keep-alive\n\n"
+                continue
+            kind = result.get("type")
+            if kind == "start":
+                yield sse("start", {
+                    "job_id": job_id, "sources": result.get("sources", []),
+                    "answered_by": result.get("worker_id", "unknown"),
+                })
+            elif kind == "delta":
+                if first_piece:
+                    first_token_latency.observe(time.monotonic() - start)
+                    first_piece = False
+                yield sse("delta", {"text": result.get("text", "")})
+            elif result.get("error"):
+                finished, status = True, "error"
+                yield sse("error", {"status": 502, "detail": result["error"]})
+                return
+            else:
+                finished = True
+                response = final_response(job_id, result, start)
+                status = "success"
+                query_latency.observe(response.latency_ms / 1000)
+                yield sse("done", response.model_dump())
+                return
+    except RedisError as exc:
+        status = "error"
+        yield sse("error", {"status": 503, "detail": f"Queue unavailable: {exc}"})
+    finally:
+        pending.pop(job_id, None)
+        active_jobs.dec()
+        query_counter.labels(status=status).inc()
+        if not finished:
+            # The client left or the time ran out: stop the LLM worker, which may already
+            # be writing. Shielded: this runs while the response is being cancelled.
+            with anyio.CancelScope(shield=True):
+                try:
+                    await redis_client.set(CANCEL_PREFIX + job_id, 1, ex=CANCEL_TTL)
+                except RedisError as exc:
+                    print(f"[{job_id}] Could not cancel: {exc}")
 
 
 @app.get("/ready")
@@ -347,3 +445,28 @@ async def delete_document(name: str = DocumentName, _: str = Depends(access.auth
         raise HTTPException(status_code=404, detail=f"No document named {name!r}")
     document_changes.labels(action="deleted").inc()
     return DocumentChange(name=name, chunks=removed, status="deleted")
+
+
+@app.post("/query/stream", response_class=StreamingResponse, responses={200: {
+    "content": {"text/event-stream": {}},
+    "description": "Server-sent events: start, delta (repeated), then done or error",
+}})
+async def stream_rag_query(body: QueryInput, client: str = Depends(access.authenticate)):
+    """Like /query, but sends the answer while it is written, as server-sent events.
+
+    Refusals (401, 429, 503) come as ordinary HTTP errors, before the stream starts.
+    """
+    try:
+        await access.check_rate_limit(redis_client, client)
+        await require_llm_workers()
+    except HTTPException as exc:
+        query_counter.labels(status="rate_limited" if exc.status_code == 429 else "error").inc()
+        raise
+    except RedisError as exc:
+        query_counter.labels(status="error").inc()
+        raise HTTPException(status_code=503, detail=f"Queue unavailable: {exc}") from exc
+    return StreamingResponse(
+        stream_job(body.query), media_type="text/event-stream",
+        # No caching, and no buffering by proxies such as nginx, which would hold the pieces
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

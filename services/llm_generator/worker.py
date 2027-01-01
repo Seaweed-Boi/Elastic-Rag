@@ -8,6 +8,10 @@ Each worker registers itself by sending heartbeats. Workers put back the unfinis
 any worker whose heartbeats stop, so a crashed or removed worker loses nothing.
 
 Runs LLM_CONCURRENCY jobs at once, since each one mostly waits on the LLM.
+
+A job with "stream" set gets its answer in pieces as the LLM writes it: a "start" message
+with the sources, a "delta" message per piece, then the usual final result. If the gateway
+gives up on it (its client left), it sets the job's cancel key and the worker stops.
 """
 import json
 import os
@@ -22,7 +26,7 @@ from prometheus_client import Counter, Histogram, start_http_server
 
 load_dotenv()
 
-from llm_client import generate  # noqa: E402  (reads its settings at import time)
+from llm_client import generate, generate_stream  # noqa: E402  (reads its settings at import time)
 
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
@@ -40,6 +44,8 @@ BLOCK_SECONDS = 5
 RESULT_TTL = 300
 HEARTBEAT_SECONDS = 3
 HEARTBEAT_TTL = 10  # a worker silent this long is dead, and its jobs are put back
+CANCEL_PREFIX = "job:cancel:"  # set by the gateway when nobody waits for the job any more
+CANCEL_CHECK_SECONDS = 0.5
 STAGE = "llm"
 
 stopping = threading.Event()  # set on SIGTERM: take no more jobs
@@ -71,6 +77,30 @@ def publish_result(r: redis.Redis, job: dict, result: dict) -> None:
     message = json.dumps({"job_id": job["job_id"], **result})
     # The expiry cleans up after a gateway that went away
     r.pipeline().rpush(key, message).expire(key, RESULT_TTL).execute()
+
+
+class Cancelled(Exception):
+    pass
+
+
+def stream_answer(r: redis.Redis, job: dict) -> str:
+    """Send the answer to the gateway piece by piece, and return all of it."""
+    job_id = job["job_id"]
+    publish_result(r, job, {"type": "start", "sources": job.get("sources", []), "worker_id": WORKER_ID})
+    pieces = []
+    checked = time.monotonic()
+    stream = generate_stream(job["prompt"], job_id, job.get("deadline"))
+    try:
+        for piece in stream:
+            pieces.append(piece)
+            publish_result(r, job, {"type": "delta", "text": piece})
+            if time.monotonic() - checked >= CANCEL_CHECK_SECONDS:
+                checked = time.monotonic()
+                if r.exists(CANCEL_PREFIX + job_id):
+                    raise Cancelled()
+    finally:
+        stream.close()  # closes the connection, so the LLM stops writing too
+    return "".join(pieces)
 
 
 def reap_dead_workers(r: redis.Redis) -> None:
@@ -110,15 +140,28 @@ def handle_job(r: redis.Redis, raw: str) -> None:
         print(f"[{job_id}] Dropped: past its deadline")
         jobs_total.labels(STAGE, "expired").inc()
         return
+    if job.get("stream") and r.exists(CANCEL_PREFIX + job_id):
+        print(f"[{job_id}] Dropped: cancelled")
+        jobs_total.labels(STAGE, "cancelled").inc()
+        return
     start = time.monotonic()
     try:
+        if job.get("stream"):
+            answer = stream_answer(r, job)
+        else:
+            answer = generate(job["prompt"], job_id, deadline)
         result = {
-            "answer": generate(job["prompt"], job_id, deadline),
+            "answer": answer,
             "retrieved_docs": job.get("retrieved_docs", []),
             "sources": job.get("sources", []),
         }
         outcome = "done"
         print(f"[{job_id}] Answered in {time.monotonic() - start:.2f}s")
+    except Cancelled:
+        print(f"[{job_id}] Stopped: cancelled by the gateway")
+        duration.labels(STAGE).observe(time.monotonic() - start)
+        jobs_total.labels(STAGE, "cancelled").inc()
+        return
     except Exception as exc:
         print(f"[{job_id}] Generation failed: {exc}")
         result = {"error": f"Generation failed: {exc}"}

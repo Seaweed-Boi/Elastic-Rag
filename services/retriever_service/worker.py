@@ -142,6 +142,8 @@ def handle_job(r: redis.Redis, qdrant: QdrantClient, raw: str) -> None:
             "created_at": job.get("created_at"),
             "reply_to": job.get("reply_to"),
         }
+        if job.get("stream"):
+            output["stream"] = True  # the LLM worker sends the answer in pieces
         r.rpush(LLM_QUEUE, json.dumps(output))
         jobs_total.labels(STAGE, "done").inc()
     except Exception as exc:
