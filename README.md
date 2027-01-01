@@ -5,7 +5,7 @@ A high-performance **Retrieval-Augmented Generation (RAG)** system with microser
 ## 🚀 Features
 
 - **Microservices Architecture**: Modular design with independent services (API Gateway, Encoder, Retriever, LLM Generator)
-- **Vector Search**: Qdrant-powered semantic search for document retrieval
+- **Vector Search**: Qdrant-powered semantic search for document retrieval, reranked by a cross-encoder for relevance
 - **Documents API**: Add, replace and delete documents while the system runs (`PUT /documents/<name>`), no reload needed
 - **Streamed answers**: `/query/stream` sends the answer as it is written (server-sent events), so text appears in tens of milliseconds instead of after the whole answer
 - **Message Queue**: Redis-based asynchronous job processing
@@ -21,9 +21,14 @@ Client
   │  POST /query
   ▼
 API Gateway ──▶ Encoder ──▶ Retriever ──▶ LLM workers (any number) ──▶ Mock LLM or a real LLM API
-  ▲             (vector)    (Qdrant)      (share one queue)
-  └──────────────────── answer, via Redis ────────┘
+  ▲             (vector)    (Qdrant, then │ (share one queue)
+  │                          reranking)   │
+  └──────────────────── answer, via Redis ┘
 ```
+
+The retriever takes the 10 chunks closest to the question from Qdrant, has the encoder's
+reranker score each one against the question, and gives the LLM the best 3 (see
+[Reranking](#reranking)).
 
 Every arrow between services is a Redis queue. All LLM workers pull from one shared
 queue, so a worker takes a job only when it has a free slot: a busy or slow worker is
@@ -176,7 +181,7 @@ print(response.json())
   "retrieved_docs": ["Caching stores frequently used data in fast storage..."],
   "sources": [
     {"text": "Caching stores frequently used data in fast storage...", "score": 0.6412,
-     "document": "corpus.txt", "chunk": 5}
+     "rerank_score": 2.588, "document": "corpus.txt", "chunk": 5}
   ],
   "latency_ms": 267.4,
   "answered_by": "1768c411ba32"
@@ -184,9 +189,10 @@ print(response.json())
 ```
 
 `sources` are the passages the answer was based on, best match first. `score` is the
-passage's cosine similarity to the question (1 is identical; passages below
-`SCORE_THRESHOLD` are left out), `document` is the name of the document it comes from,
-and `chunk` is its position in that document.
+passage's cosine similarity to the question (1 is identical), and `rerank_score` the
+reranker's score (higher is more relevant; `null` when reranking is off or failed).
+`document` is the name of the document it comes from, and `chunk` is its position in
+that document.
 `retrieved_docs` holds the same passages' text only. `answered_by` is the LLM worker that
 answered (its container's hostname).
 
@@ -247,6 +253,57 @@ sidebar shows whether the gateway is ready.
 pip install -r requirements-dev.txt
 pytest
 ```
+
+### Retrieval Quality
+```bash
+docker compose up -d                # uses the running encoder and Qdrant
+pip install -r requirements-dev.txt
+python eval/retrieval_benchmark.py
+```
+Measures how often retrieval finds the passage that answers a question, on Wikipedia
+articles from [SQuAD v1.1](https://rajpurkar.github.io/SQuAD-explorer/) (CC BY-SA 4.0;
+downloaded once into `eval/.cache`). It loads 40 of the dev set's 48 articles into a
+temporary collection with the ingest job's code, searches with the retriever's code, and
+deletes the collection afterwards. A question counts as answered if a retrieved chunk is
+from the paragraph the question was written about and contains its answer. Questions
+about the 8 articles left out have no answer in the collection: for those, the pipeline
+should pass the LLM nothing. Options: `--chunk-chars`, `--k`, `--thresholds`, `--keep`
+(reuse the collection), `--json` (save the results).
+
+Add `--no-rerank` to rank by similarity alone. Results over 500 answerable and 200
+unanswerable questions, with all-MiniLM-L6-v2 embeddings, 800-character chunks and 3
+passages:
+
+| Ranking | Top 1 | Top 3 | Top 10 | Retrieval time |
+|---|---|---|---|---|
+| Similarity alone | 58.4% | 77.6% | 89.8% | 2.4 ms |
+| Reranked (the default) | 73.6% | 85.4% | 89.8% | 20 ms |
+
+What the LLM is given, depending on the threshold:
+
+| Setting | Answer in what the LLM gets | Answerable, got nothing | Unanswerable, got passages |
+|---|---|---|---|
+| Similarity alone, `SCORE_THRESHOLD=0.3` | 77.6% | 0.2% | 93.5% |
+| Similarity alone, `SCORE_THRESHOLD=0.5` | 63.8% | 18.4% | 5.0% |
+| Reranked, `RERANK_THRESHOLD=-6` | 83.8% | 4.0% | 13.0% |
+| Reranked, `RERANK_THRESHOLD=-5` (default) | 83.0% | 5.2% | 7.5% |
+| Reranked, `RERANK_THRESHOLD=-3` | 80.2% | 9.0% | 2.5% |
+
+Similarity alone can't tell unrelated passages from relevant ones: at 0.3 it holds back
+almost nothing, and at 0.5 it already drops a fifth of the real answers. The reranker's
+score can: it passes passages for 7.5% of the questions the documents can't answer, while
+finding more answers than before.
+
+Other experiments (the same questions, ranked by similarity alone):
+
+| Change | Top 1 | Top 3 | Cost |
+|---|---|---|---|
+| Whole paragraphs (`--chunk-chars 5000`) | 63.6% | 81.4% | Longer prompts: 3 passages of up to 4,000 characters |
+| 1,200-character chunks | 62.4% | 80.4% | Longer prompts |
+| 300-character chunks | 54.2% | 74.4% | |
+| `BAAI/bge-small-en-v1.5` embeddings | 62.0% | 80.2% | Twice as slow to embed |
+| bge-small and whole paragraphs | 68.4% | 83.0% | Both of the above |
+| Reranking the top 20 with `cross-encoder/ms-marco-MiniLM-L6-v2` | 81.6% | 90.8% | About 250 ms of CPU per query |
 
 ### Prometheus Metrics
 
@@ -313,7 +370,7 @@ A ready-made dashboard over the metrics above, refreshed every 5 seconds:
 
 - **Overview:** answered queries per second, share failed, p95 latency, live LLM workers, and queries in progress
 - **Traffic:** queries by result, p50/p95/p99 latency, and the time to the first piece of streamed answers
-- **Pipeline stages:** how long jobs wait before each stage (the bottleneck is where this jumps), time per job, jobs by outcome, queue lengths, and encoder batch size
+- **Pipeline stages:** how long jobs wait before each stage (the bottleneck is where this jumps), time per job, jobs by outcome, queue lengths, encoder batch size, and reranking time and fallbacks
 - **LLM workers and access:** answers per worker, and queries refused for a bad API key or the rate limit
 
 Anyone who can open the page can view it. To change settings, sign in as `admin` with
@@ -364,7 +421,10 @@ Set these in `.env` (see `.env.example`):
 | `LLM_API_BASE` | empty (mock) | Base URL of an OpenAI-compatible API |
 | `LLM_API_KEY` | empty | API key |
 | `LLM_MODEL` | empty | Model name |
-| `SCORE_THRESHOLD` | `0.3` | Minimum similarity for a chunk to be used |
+| `SCORE_THRESHOLD` | `0.3` | Minimum similarity for a chunk to be used, without reranking |
+| `RERANK_MODEL` | `cross-encoder/ms-marco-TinyBERT-L2-v2` | Reranker; set it empty to turn reranking off |
+| `RERANK_CANDIDATES` | `10` | Chunks taken from Qdrant for the reranker |
+| `RERANK_THRESHOLD` | `-5` | Minimum reranker score for a chunk to be used |
 | `INGEST_FORCE` | empty | Set to `1` to rebuild the collection even if the model hasn't changed |
 | `MAX_DOCUMENT_BYTES` | `1048576` | Largest document `PUT /documents/<name>` accepts |
 | `LLM_CONCURRENCY` | `4` | Jobs each LLM worker runs at once. Raise it as far as your LLM API's rate limit allows |
@@ -408,6 +468,31 @@ Document changes aren't rate limited.
 
 To rotate a key, add the new one to `API_KEYS`, move clients to it, then remove the old one.
 
+### Reranking
+Similarity search compares the question's vector with each chunk's, computed separately,
+which is fast but misses much of what makes a passage answer a question. So the retriever
+takes `RERANK_CANDIDATES` (10) chunks from Qdrant, and the encoder's reranker, a
+cross-encoder that reads the question and a passage together, scores each. The LLM gets
+the best 3 that score at least `RERANK_THRESHOLD`. On the
+[benchmark](#retrieval-quality) this puts the answer in those 3 for 85.4% of questions
+instead of 77.6%, and stops most unrelated passages from reaching the LLM.
+
+The default, `cross-encoder/ms-marco-TinyBERT-L2-v2` (about 18 MB), scores about 1,000
+pairs a second on CPU, so it adds about 10 ms of CPU per query. The encoder scores
+questions that arrive together in one batch. Measured with the mock LLM, throughput is the
+same with and without it (the LLM stage is the limit), and one query's p95 latency is
+about 10 ms higher. The encoder downloads it on first start and reports `loading` in
+`/ready` until it has loaded.
+
+If reranking fails, the retriever uses similarity alone, with `SCORE_THRESHOLD`, and logs
+it once; `rag_rerank_fallbacks_total` counts those queries, and the dashboard shows them
+under **Reranking**. To turn reranking off, set `RERANK_MODEL=` (empty) in `.env`.
+
+`RERANK_THRESHOLD` trades answers for noise: lower it to miss fewer answers, raise it to
+pass the LLM fewer unrelated passages (see the table in
+[Retrieval Quality](#retrieval-quality)). It was chosen on SQuAD; check it against your
+own documents with questions you know the answers to.
+
 ### Scaling Workers
 
 Change the number of LLM workers at any time, even under load:
@@ -445,6 +530,8 @@ Elastic-Rag/
 │   ├── prometheus/
 │   │   └── prometheus.yml      # Metrics config
 │   └── grafana/               # Dashboard and its provisioning
+├── eval/
+│   └── retrieval_benchmark.py # Retrieval quality on SQuAD
 ├── tests/                     # Unit tests
 └── utils/
     └── load_tester.py         # Testing utilities

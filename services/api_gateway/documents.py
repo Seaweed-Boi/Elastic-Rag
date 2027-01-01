@@ -50,8 +50,9 @@ class NeedsRebuild(Exception):
     """
 
 
-def chunk_text(text: str, max_chars: int = MAX_CHARS) -> list[str]:
+def chunk_text(text: str, max_chars: int | None = None) -> list[str]:
     """Split on blank lines, then split paragraphs that are too long at word boundaries."""
+    max_chars = max_chars or MAX_CHARS
     chunks = []
     for paragraph in text.split("\n\n"):
         current = ""

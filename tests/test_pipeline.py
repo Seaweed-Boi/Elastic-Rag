@@ -56,7 +56,7 @@ def test_gateway_without_live_workers_returns_503(gateway):
 
 def test_gateway_queues_the_job_and_reports_who_answered(gateway, monkeypatch):
     beat(gateway.test_redis)
-    source = {"text": "doc", "score": 0.82, "document": "corpus.txt", "chunk": 4}
+    source = {"text": "doc", "score": 0.82, "rerank_score": 5.2, "document": "corpus.txt", "chunk": 4}
     finish_with(monkeypatch, gateway, {
         "answer": "yes", "retrieved_docs": ["doc"], "sources": [source], "worker_id": "w1",
     })
@@ -120,7 +120,7 @@ def stream_pipeline(gateway, *replies, delay=0):
 def test_gateway_streams_the_answer_as_server_sent_events(gateway, monkeypatch):
     monkeypatch.setattr(gateway, "QUERY_TIMEOUT", 5)
     beat(gateway.test_redis)
-    sources = [{"text": "doc", "score": 0.8, "document": "corpus.txt", "chunk": 1}]
+    sources = [{"text": "doc", "score": 0.8, "rerank_score": 3.1, "document": "corpus.txt", "chunk": 1}]
     thread = stream_pipeline(
         gateway,
         {"type": "start", "sources": sources, "worker_id": "w1"},
@@ -335,6 +335,65 @@ def test_retriever_builds_the_prompt_for_the_shared_llm_queue(load):
     assert "stream" not in out
     worker.handle_job(r, make_qdrant(worker.QDRANT_COLLECTION), json.dumps({**job, "stream": True}))
     assert json.loads(r.lpop("job:llm_in"))["stream"] is True
+
+
+def reranking(worker, monkeypatch, handler):
+    """Turn reranking on, with `handler` standing in for the encoder's /rerank."""
+    import httpx
+    monkeypatch.setattr(worker, "RERANK_MODEL", "tiny")
+    monkeypatch.setattr(worker, "_rerank_failing", False)
+    monkeypatch.setattr(worker, "http", httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+def make_ranked_qdrant(collection, texts):
+    """Chunks whose similarity to the vector [1, 0] falls in the order given."""
+    qdrant = QdrantClient(":memory:")
+    qdrant.create_collection(collection, vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE))
+    qdrant.upsert(collection, points=[
+        models.PointStruct(id=i, vector=[1, i * 0.1], payload={"document": text, "source": "d.txt", "chunk": i})
+        for i, text in enumerate(texts)
+    ])
+    return qdrant
+
+
+def test_retriever_reranks_the_candidates_and_drops_irrelevant_ones(load, monkeypatch):
+    import httpx
+    worker = load("services/retriever_service", "worker")
+    sent = []
+
+    def encoder(request):
+        body = json.loads(request.content)
+        sent.append(body)
+        scores = {"best": 7.5, "good": 2.0, "fine": 0.5, "off-topic": -9.0}
+        return httpx.Response(200, json={"scores": [scores[t] for t in body["texts"]], "model": "tiny"})
+
+    reranking(worker, monkeypatch, encoder)
+    qdrant = make_ranked_qdrant(worker.QDRANT_COLLECTION, ["off-topic", "fine", "good", "best"])
+    hits = worker.retrieve(qdrant, [1, 0], "q?")
+    assert [h["text"] for h in hits] == ["best", "good", "fine"]  # reranked; top K_HITS
+    assert hits[0]["rerank_score"] == 7.5 and 0 < hits[0]["score"] < 1
+    assert sent[0]["query"] == "q?" and len(sent[0]["texts"]) == 4  # every candidate
+
+    monkeypatch.setattr(worker, "RERANK_THRESHOLD", 1.0)
+    assert [h["text"] for h in worker.retrieve(qdrant, [1, 0], "q?")] == ["best", "good"]
+
+
+def test_retriever_falls_back_to_similarity_when_reranking_fails(load, monkeypatch, capsys):
+    import httpx
+    worker = load("services/retriever_service", "worker")
+    reranking(worker, monkeypatch, lambda request: httpx.Response(503, json={"detail": "loading"}))
+    qdrant = make_ranked_qdrant(worker.QDRANT_COLLECTION, ["a", "b", "c", "d"])
+    for _ in range(3):
+        hits = worker.retrieve(qdrant, [1, 0], "q?")
+        assert [h["text"] for h in hits] == ["a", "b", "c"] and "rerank_score" not in hits[0]
+    assert capsys.readouterr().out.count("Reranking failed") == 1  # logged once, not per query
+    assert "rag_rerank_fallbacks_total 3.0" in generate_latest().decode()
+
+    reranking(worker, monkeypatch, lambda request: httpx.Response(
+        200, json={"scores": [1.0] * len(json.loads(request.content)["texts"]), "model": "tiny"}))
+    monkeypatch.setattr(worker, "_rerank_failing", True)
+    assert worker.retrieve(qdrant, [1, 0], "q?")[0]["rerank_score"] == 1.0
+    assert "Reranking works again" in capsys.readouterr().out
 
 
 def test_retriever_fails_fast_without_workers(load):
@@ -767,6 +826,53 @@ def test_chunking_splits_paragraphs_and_long_text(load):
     assert " ".join(chunks).split() == ["word"] * 100
 
 
+def test_chunk_size_can_be_changed_after_import(load, monkeypatch):
+    documents = load("services/api_gateway", "documents")
+    monkeypatch.setattr(documents, "MAX_CHARS", 10)
+    assert documents.chunk_text("aaaa bbbb cccc") == ["aaaa bbbb", "cccc"]
+
+
+def squad_article(title, *paragraphs):
+    return {"title": title, "paragraphs": [
+        {"context": context, "qas": [{"question": q, "answers": [{"text": a}]} for q, a in qas]}
+        for context, qas in paragraphs
+    ]}
+
+
+def test_benchmark_counts_an_answer_only_from_its_own_paragraph(load):
+    bench = load("eval", "retrieval_benchmark")
+    articles = [
+        squad_article("Rivers", ("The Nile is long.  It flows north.", [("Which way?", "north")])),
+        squad_article("Cities", ("Paris lies north of Lyon.", [("Where is Paris?", "north of Lyon")])),
+    ]
+    docs, answerable, unanswerable = bench.split(articles, held_out=1, answerable=5, unanswerable=5, seed=0)
+    assert len(docs) == len(answerable) == len(unanswerable) == 1
+    assert bench.split(articles, 1, 5, 5, 0) == (docs, answerable, unanswerable)  # same every run
+    q = {"question": "Which way?", "document": "Rivers", "paragraph": "the nile is long. it flows north.",
+         "answers": ["north"]}
+    right = {"text": "It flows  north.", "document": "Rivers"}
+    assert bench.answers(q, right)
+    assert not bench.answers(q, {"text": "Paris lies north of Lyon.", "document": "Cities"})  # other article
+    assert not bench.answers(q, {"text": "The Nile is long.", "document": "Rivers"})  # no answer in it
+    assert bench.rank_of_answer(q, [{"text": "The Nile is long.", "document": "Rivers"}, right]) == 2
+
+
+def test_benchmark_report_applies_k_and_the_threshold(load):
+    bench = load("eval", "retrieval_benchmark")
+    q = {"document": "D", "paragraph": "the answer is here", "answers": ["answer"]}
+    miss = {"text": "nothing", "document": "D", "score": 0.9}
+    hit = {"text": "the answer is here", "document": "D", "score": 0.35}
+    results = bench.report(
+        [(q, [miss, hit]), (q, [miss, miss, miss, hit])], [[{"text": "x", "document": "E", "score": 0.5}]],
+        k=3, thresholds=[0.0, 0.4, 0.6],
+    )
+    assert (results["hit@1"], results["hit@3"], results["hit@10"]) == (0, 0.5, 1)
+    assert results["mrr@10"] == (1 / 2 + 1 / 4) / 2
+    rows = {row["threshold"]: row for row in results["thresholds"]}
+    assert rows[0.0]["answer_found"] == 0.5 and rows[0.4]["answer_found"] == 0  # 0.35 is cut
+    assert rows[0.6]["unanswerable_with_passages"] == 0 and rows[0.4]["unanswerable_with_passages"] == 1
+
+
 def fake_encoder(model="m", calls=None):
     async def encode(texts):
         if calls is not None:
@@ -1037,6 +1143,59 @@ def test_encoder_is_ready_only_once_the_model_has_loaded(load, monkeypatch):
 
     monkeypatch.setattr(encoder, "ready_client", down_redis())
     assert failing(client.get("/ready")) == {"redis"}
+
+
+class FakeReranker:
+    def __init__(self):
+        self.batches = []
+
+    def predict(self, pairs, batch_size):
+        self.batches.append(len(pairs))
+        return [float(len(passage)) for _, passage in pairs]
+
+
+def test_encoder_reranks_requests_that_arrive_together_in_one_batch(load, monkeypatch):
+    encoder = load("services/encoder_service", "app")
+    monkeypatch.setattr(encoder, "RERANK_MODEL", "tiny")
+    model = FakeReranker()
+    monkeypatch.setattr(encoder, "_reranker", model)
+    monkeypatch.setattr(encoder, "get_model", lambda: None)
+
+    async def run():
+        encoder.rerank_queue = asyncio.Queue()
+        loop = asyncio.create_task(encoder.rerank_loop())
+        first = encoder.rerank(encoder.RerankRequest(query="q", texts=["a", "bbb"]))
+        second = encoder.rerank(encoder.RerankRequest(query="q", texts=["cc"]))
+        results = await asyncio.gather(first, second)
+        loop.cancel()
+        return results
+
+    first, second = asyncio.run(run())
+    assert (first.scores, second.scores) == ([1.0, 3.0], [2.0])
+    assert model.batches == [3]  # both requests in one call to the model
+
+
+def test_encoder_refuses_to_rerank_without_a_reranker(load, monkeypatch):
+    encoder = load("services/encoder_service", "app")
+    client = TestClient(encoder.app)
+    body = {"query": "q", "texts": ["a"]}
+    assert client.post("/rerank", json=body).status_code == 404  # RERANK_MODEL not set
+    monkeypatch.setattr(encoder, "RERANK_MODEL", "tiny")
+    assert client.post("/rerank", json=body).json()["detail"] == "The reranker is still loading"
+
+
+def test_encoder_is_ready_once_its_reranker_has_loaded_too(load, monkeypatch):
+    encoder = load("services/encoder_service", "app")
+    monkeypatch.setattr(encoder, "ready_client", fakeredis.FakeAsyncRedis())
+    monkeypatch.setattr(encoder, "worker", Running())
+    monkeypatch.setattr(encoder, "_model", object())
+    monkeypatch.setattr(encoder, "RERANK_MODEL", "tiny")
+    client = TestClient(encoder.app)
+    assert client.get("/ready").json()["checks"]["reranker"]["status"] == "loading"
+    monkeypatch.setattr(encoder, "_reranker_error", "no network")
+    assert failing(client.get("/ready")) == {"reranker"}
+    monkeypatch.setattr(encoder, "_reranker", FakeReranker())
+    assert client.get("/ready").status_code == 200
 
 
 def test_encoder_retries_loading_the_model(load, monkeypatch):

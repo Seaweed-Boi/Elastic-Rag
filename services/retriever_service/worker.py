@@ -1,5 +1,10 @@
 """Retriever: finds relevant chunks in Qdrant and builds the LLM prompt.
 
+With RERANK_MODEL set, it takes RERANK_CANDIDATES chunks from Qdrant and has the encoder's
+reranker score each against the question, then keeps the best K_HITS that score at least
+RERANK_THRESHOLD. Without it, or if the reranker fails, it keeps Qdrant's best K_HITS
+that are at least SCORE_THRESHOLD similar to the question.
+
 Runs RETRIEVER_CONCURRENCY jobs at once, since each one mostly waits on Qdrant.
 """
 import json
@@ -9,6 +14,7 @@ import threading
 import time
 from pathlib import Path
 
+import httpx
 import redis
 from dotenv import load_dotenv
 from prometheus_client import Counter, Histogram, start_http_server
@@ -24,6 +30,11 @@ QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "rag_collection")
 K_HITS = int(os.getenv("K_HITS", "3"))
 SCORE_THRESHOLD = float(os.getenv("SCORE_THRESHOLD", "0.3"))
 CONCURRENCY = int(os.getenv("RETRIEVER_CONCURRENCY", "4"))
+ENCODER_URL = os.getenv("ENCODER_URL", "http://encoder_service:8000")
+RERANK_MODEL = os.getenv("RERANK_MODEL", "")  # empty: no reranking
+RERANK_CANDIDATES = int(os.getenv("RERANK_CANDIDATES", "10"))
+RERANK_THRESHOLD = float(os.getenv("RERANK_THRESHOLD", "-5"))
+RERANK_TIMEOUT = float(os.getenv("RERANK_TIMEOUT", "5"))
 METRICS_PORT = int(os.getenv("METRICS_PORT", "9100"))
 
 QUEUE_IN = "job:retriever_in"
@@ -42,6 +53,14 @@ duration = Histogram(
     "rag_stage_duration_seconds", "Time spent on one job", ["stage"],
     buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5],
 )
+rerank_seconds = Histogram(
+    "rag_rerank_seconds", "Time to rerank one question's candidates",
+    buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5],
+)
+rerank_fallbacks = Counter(
+    "rag_rerank_fallbacks_total", "Questions answered without reranking, because it failed",
+)
+http = httpx.Client()  # shared by the threads: keeps connections to the encoder open
 age_at_pickup = Histogram(
     "rag_job_age_at_pickup_seconds", "Time since the gateway accepted the job", ["stage"],
     buckets=[0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
@@ -63,8 +82,8 @@ def expired(job: dict) -> bool:
     return time.time() > job.get("deadline", float("inf"))
 
 
-def retrieve(qdrant: QdrantClient, vector: list[float]) -> list[dict]:
-    """The best-matching chunks, best first: their text, similarity score and origin.
+def search(qdrant: QdrantClient, vector: list[float], limit: int) -> list[dict]:
+    """Qdrant's closest chunks, best first: their text, similarity score and origin.
 
     The score is the cosine similarity to the question (1 is identical). The origin is the
     document's name and the chunk's position in it; data loaded by older versions has no
@@ -74,9 +93,8 @@ def retrieve(qdrant: QdrantClient, vector: list[float]) -> list[dict]:
         hits = qdrant.query_points(
             collection_name=QDRANT_COLLECTION,
             query=vector,
-            limit=K_HITS,
+            limit=limit,
             with_payload=True,
-            score_threshold=SCORE_THRESHOLD,
         ).points
     except Exception:
         # Checked only on failure, so a normal query costs one round trip
@@ -94,6 +112,53 @@ def retrieve(qdrant: QdrantClient, vector: list[float]) -> list[dict]:
         }
         for hit in hits
     ]
+
+
+def rerank(query: str, hits: list[dict], timeout: float = RERANK_TIMEOUT) -> list[dict]:
+    """The hits with the reranker's score added, best first. Raises if it can't be reached."""
+    if not hits:
+        return []
+    start = time.monotonic()
+    try:
+        response = http.post(
+            f"{ENCODER_URL}/rerank", json={"query": query, "texts": [h["text"] for h in hits]},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        scores = response.json()["scores"]
+    finally:
+        rerank_seconds.observe(time.monotonic() - start)
+    ranked = [{**hit, "rerank_score": round(score, 3)} for hit, score in zip(hits, scores)]
+    return sorted(ranked, key=lambda h: h["rerank_score"], reverse=True)
+
+
+_rerank_failing = False  # logged once each time reranking starts or stops failing
+
+
+def retrieve(
+    qdrant: QdrantClient, vector: list[float], query: str, deadline: float | None = None,
+) -> list[dict]:
+    """The chunks to give the LLM, best first (see the module's docstring)."""
+    global _rerank_failing
+    if not RERANK_MODEL:
+        hits = search(qdrant, vector, K_HITS)
+        return [h for h in hits if h["score"] >= SCORE_THRESHOLD]
+    candidates = search(qdrant, vector, max(RERANK_CANDIDATES, K_HITS))
+    timeout = RERANK_TIMEOUT
+    if deadline is not None:
+        timeout = max(0.1, min(timeout, deadline - time.time()))
+    try:
+        ranked = rerank(query, candidates, timeout)
+    except (httpx.HTTPError, KeyError, ValueError) as exc:
+        rerank_fallbacks.inc()
+        if not _rerank_failing:
+            print(f"Reranking failed, using similarity alone until it works again: {exc}")
+        _rerank_failing = True
+        return [h for h in candidates[:K_HITS] if h["score"] >= SCORE_THRESHOLD]
+    if _rerank_failing:
+        print("Reranking works again")
+        _rerank_failing = False
+    return [h for h in ranked if h["rerank_score"] >= RERANK_THRESHOLD][:K_HITS]
 
 
 def _is_alias(qdrant: QdrantClient) -> bool:
@@ -127,7 +192,7 @@ def handle_job(r: redis.Redis, qdrant: QdrantClient, raw: str) -> None:
         return
     start = time.monotonic()
     try:
-        sources = retrieve(qdrant, job["vector"])
+        sources = retrieve(qdrant, job["vector"], job["query"], job.get("deadline"))
         documents = [source["text"] for source in sources]
         print(f"[{job_id}] Found {len(documents)} chunks")
         # Fail now rather than leave the job queued until the gateway gives up
