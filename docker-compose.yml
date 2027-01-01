@@ -170,6 +170,33 @@ services:
       timeout: 5s
       retries: 3
 
+  # Optional: docker compose --profile dashboard up -d   (http://localhost:3000/d/elastic-rag)
+  grafana:
+    image: grafana/grafana:13.4.1
+    profiles: [dashboard]
+    environment:
+      # Anyone who can open the page may view the dashboards; editing needs the admin login
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./rag-optimizer/grafana/provisioning:/etc/grafana/provisioning:ro,z
+      - ./rag-optimizer/grafana/dashboards:/etc/grafana/dashboards:ro,z
+      - grafana_data:/var/lib/grafana  # users, preferences
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
   # Optional: docker compose --profile ui up -d
   streamlit:
     build: ./rag-optimizer/streamlit_app
@@ -197,3 +224,4 @@ services:
 volumes:
   qdrant_storage:
   model_cache:
+  grafana_data:
