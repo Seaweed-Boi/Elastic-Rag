@@ -79,7 +79,8 @@ This will start:
 - **Prometheus** (port 9090) - Metrics collection
 - **Ingest** - One-shot job that loads `data/corpus.txt` if it changed, then exits
 
-The first start is slow: the encoder downloads PyTorch and the embedding model.
+The first start is slow: the encoder downloads PyTorch, the embedding model and the
+reranker.
 
 All ports are published on `127.0.0.1` only. To reach the gateway from other machines,
 remove the `127.0.0.1:` prefix from its `ports` entry in `docker-compose.yml`, but first
@@ -519,8 +520,8 @@ Elastic-Rag/
 │   └── corpus.txt              # RAG knowledge base
 ├── services/
 │   ├── api_gateway/           # Entry point service, documents API and ingest job
-│   ├── encoder_service/       # Text encoding
-│   ├── retriever_service/     # Vector search
+│   ├── encoder_service/       # Embedding and reranking
+│   ├── retriever_service/     # Vector search, then reranking
 │   ├── llm_generator/         # Answer generation workers
 │   └── mock_llm/              # Simulated LLM
 ├── rag-optimizer/
@@ -567,6 +568,10 @@ docker compose exec redis redis-cli ping
 ```
 
 ### Empty Responses
+If answers say nothing relevant was found but the documents do cover the question, the
+reranker may have scored every passage below `RERANK_THRESHOLD`. Lower it (e.g.
+`RERANK_THRESHOLD=-7` in `.env`, then `docker compose up -d`); `rerank_score` in each
+response's `sources` shows how close passages came. See [Reranking](#reranking).
 ```bash
 # Reload the corpus
 docker compose run --rm ingest
@@ -587,7 +592,9 @@ curl http://localhost:9090/api/v1/targets | jq
 
 ## 📈 Performance Benchmarks
 
-With the mock LLM, which takes about 120 ms per answer, and 2 LLM workers:
+With the mock LLM, which takes about 120 ms per answer, and 2 LLM workers. These were
+measured before reranking was added; with it, throughput is the same (the LLM stage is
+still the limit, see [Reranking](#reranking)).
 
 | Setup | Clients | Throughput | p50 latency | p99 latency |
 |---|---|---|---|---|
