@@ -1,9 +1,18 @@
-"""LLM worker: takes prompts from this replica's own queue and stores the answers.
+"""LLM worker: takes prompts from the shared LLM queue and returns the answers.
+
+Any number of workers can run (docker compose up --scale llm_generator=N). They all pull
+from one queue, so each takes a job only when it has a free thread: no worker is sent more
+than it can handle, and a new worker starts helping as soon as it is up.
+
+Each worker registers itself by sending heartbeats. Workers put back the unfinished jobs of
+any worker whose heartbeats stop, so a crashed or removed worker loses nothing.
 
 Runs LLM_CONCURRENCY jobs at once, since each one mostly waits on the LLM.
 """
 import json
 import os
+import signal
+import socket
 import threading
 import time
 
@@ -17,17 +26,24 @@ from llm_client import generate  # noqa: E402  (reads its settings at import tim
 
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
-REPLICA_INDEX = int(os.getenv("REPLICA_INDEX", "0"))
+# The container's hostname, unique per replica, and kept across restarts
+WORKER_ID = os.getenv("WORKER_ID") or socket.gethostname()
 CONCURRENCY = int(os.getenv("LLM_CONCURRENCY", "4"))
 METRICS_PORT = int(os.getenv("METRICS_PORT", "9100"))
-QUEUE_IN = f"job:llm_in:{REPLICA_INDEX}"
-# Jobs being worked on stay here until done, so a crash doesn't lose them
-PROCESSING = f"{QUEUE_IN}:processing"
+QUEUE_IN = "job:llm_in"
+# Jobs being worked on stay in the worker's own list until done, so a crash loses none
+PROCESSING_PREFIX = f"{QUEUE_IN}:processing:"
+PROCESSING = PROCESSING_PREFIX + WORKER_ID
+# Live workers: a sorted set of worker ids, scored by the time of their last heartbeat
+WORKERS = "llm:workers"
 BLOCK_SECONDS = 5
 RESULT_TTL = 300
 HEARTBEAT_SECONDS = 3
-HEARTBEAT_TTL = 10  # how soon a dead worker stops getting new jobs
+HEARTBEAT_TTL = 10  # a worker silent this long is dead, and its jobs are put back
 STAGE = "llm"
+
+stopping = threading.Event()  # set on SIGTERM: take no more jobs
+drained = threading.Event()  # set once the jobs in progress are finished
 
 jobs_total = Counter("rag_stage_jobs_total", "Jobs handled", ["stage", "outcome"])
 duration = Histogram(
@@ -57,15 +73,31 @@ def publish_result(r: redis.Redis, job: dict, result: dict) -> None:
     r.pipeline().rpush(key, message).expire(key, RESULT_TTL).execute()
 
 
+def reap_dead_workers(r: redis.Redis) -> None:
+    """Put back the unfinished jobs of workers that stopped sending heartbeats."""
+    for worker in r.zrangebyscore(WORKERS, "-inf", time.time() - HEARTBEAT_TTL):
+        if worker == WORKER_ID:
+            continue  # this worker was only cut off from Redis for a while
+        moved = 0
+        # Back to the front of the queue: they are the oldest jobs. Each move is atomic,
+        # so two workers reaping at once can't put back the same job twice.
+        while r.lmove(PROCESSING_PREFIX + worker, QUEUE_IN, "RIGHT", "LEFT"):
+            moved += 1
+        r.zrem(WORKERS, worker)
+        print(f"Worker {worker} stopped sending heartbeats; put back {moved} of its jobs")
+
+
 def heartbeat_loop() -> None:
-    """Tell the gateway this replica is alive, even during a slow LLM call."""
+    """Keep this worker registered, even during a slow LLM call, and reap dead workers."""
     r = connect()
     while True:
         try:
-            r.set(f"llm:alive:{REPLICA_INDEX}", 1, ex=HEARTBEAT_TTL)
+            r.zadd(WORKERS, {WORKER_ID: time.time()})
+            reap_dead_workers(r)
         except redis.RedisError as exc:
             print(f"Heartbeat failed: {exc}")
-        time.sleep(HEARTBEAT_SECONDS)
+        if drained.wait(HEARTBEAT_SECONDS):
+            return
 
 
 def handle_job(r: redis.Redis, raw: str) -> None:
@@ -92,7 +124,7 @@ def handle_job(r: redis.Redis, raw: str) -> None:
         outcome = "failed"
     duration.labels(STAGE).observe(time.monotonic() - start)
     jobs_total.labels(STAGE, outcome).inc()
-    result["replica_index"] = REPLICA_INDEX
+    result["worker_id"] = WORKER_ID
     publish_result(r, job, result)
 
 
@@ -104,10 +136,13 @@ def recover(r: redis.Redis) -> None:
 
 def work_loop() -> None:
     r = connect()
-    while True:
+    while not stopping.is_set():
         try:
             raw = r.blmove(QUEUE_IN, PROCESSING, BLOCK_SECONDS, "LEFT", "RIGHT")
-            if raw:
+            if raw and stopping.is_set():
+                # Stopped while waiting: leave the job, at the front, for another worker
+                r.pipeline().lrem(PROCESSING, 1, raw).lpush(QUEUE_IN, raw).execute()
+            elif raw:
                 try:
                     handle_job(r, raw)
                 finally:
@@ -118,7 +153,14 @@ def work_loop() -> None:
             time.sleep(2)
 
 
+def stop(*_) -> None:
+    print("Stopping: finishing the jobs in progress")
+    stopping.set()
+
+
 def main() -> None:
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     start_http_server(METRICS_PORT)
     r = connect()
     # Recover once, before any thread takes jobs: later, the processing list also holds
@@ -130,13 +172,21 @@ def main() -> None:
         except redis.RedisError as exc:
             print(f"Waiting for Redis: {exc}")
             time.sleep(2)
-    threading.Thread(target=heartbeat_loop, daemon=True).start()
+    heartbeat = threading.Thread(target=heartbeat_loop, daemon=True)
+    heartbeat.start()
     threads = [threading.Thread(target=work_loop, daemon=True) for _ in range(CONCURRENCY)]
     for thread in threads:
         thread.start()
-    print(f"LLM worker listening on {QUEUE_IN} with {CONCURRENCY} threads")
+    print(f"LLM worker {WORKER_ID} listening on {QUEUE_IN} with {CONCURRENCY} threads")
     for thread in threads:
         thread.join()
+
+    # Stopped: unregister, so nobody waits for this worker's heartbeats to run out
+    drained.set()
+    heartbeat.join()
+    recover(r)  # normally empty
+    r.zrem(WORKERS, WORKER_ID)
+    print(f"LLM worker {WORKER_ID} stopped")
 
 
 if __name__ == "__main__":

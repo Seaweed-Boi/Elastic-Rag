@@ -25,11 +25,12 @@ load_dotenv()
 
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
-LLM_REPLICAS = int(os.getenv("LLM_REPLICAS", "2"))
 QUERY_TIMEOUT = float(os.getenv("QUERY_TIMEOUT", "60"))
 MAX_QUERY_CHARS = int(os.getenv("MAX_QUERY_CHARS", "2000"))
 ENCODER_QUEUE = "job:encoder_in"
-QUEUES = [ENCODER_QUEUE, "job:retriever_in"] + [f"job:llm_in:{i}" for i in range(LLM_REPLICAS)]
+QUEUES = [ENCODER_QUEUE, "job:retriever_in", "job:llm_in"]
+LLM_WORKERS = "llm:workers"  # worker ids, scored by their last heartbeat
+HEARTBEAT_TTL = 10
 
 REPLY_QUEUE = f"gateway:replies:{uuid.uuid4().hex}"
 REPLY_BLOCK_SECONDS = 5
@@ -46,10 +47,6 @@ redis_client = Redis(connection_pool=BlockingConnectionPool(
 
 # Requests waiting for their result, by job id
 pending: dict[str, asyncio.Future] = {}
-
-# Jobs in flight per replica. In-process state is enough (and can't leak after a
-# crash) because the gateway runs as a single async process.
-in_flight = {index: 0 for index in range(LLM_REPLICAS)}
 
 # The task that hands results to waiting requests; without it every query times out
 listener: asyncio.Task | None = None
@@ -100,7 +97,7 @@ query_latency = Histogram(
     buckets=[0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
 )
 active_jobs = Gauge("api_gateway_active_jobs", "Number of active jobs")
-replica_load = Gauge("api_gateway_replica_load", "Load on each replica", ["replica_index"])
+llm_workers = Gauge("rag_llm_workers", "LLM workers sending heartbeats")
 queue_length = Gauge("rag_queue_length", "Jobs waiting in each queue", ["queue"])
 
 
@@ -114,23 +111,12 @@ class FinalResponse(BaseModel):
     answer: str
     retrieved_docs: list[str]
     latency_ms: float
-    selected_replica: str
+    answered_by: str  # the LLM worker that answered (its container hostname)
 
 
-def pick_replica(alive: list[int]) -> int:
-    """Least-connections: the live replica with the fewest jobs in flight."""
-    return min(alive, key=lambda index: in_flight[index])
-
-
-async def get_live_replicas() -> list[int]:
-    """Workers refresh an expiring heartbeat key; a missing key means the worker is down."""
-    beats = await redis_client.mget([f"llm:alive:{i}" for i in range(LLM_REPLICAS)])
-    return [i for i, beat in enumerate(beats) if beat]
-
-
-def track(replica: int, change: int) -> None:
-    in_flight[replica] += change
-    replica_load.labels(replica_index=str(replica)).set(in_flight[replica])
+async def live_llm_workers() -> int:
+    """Workers with a recent heartbeat. They share one queue, so any of them can answer."""
+    return await redis_client.zcount(LLM_WORKERS, time.time() - HEARTBEAT_TTL, "+inf")
 
 
 async def wait_for_result(job_id: str, deadline: float) -> dict | None:
@@ -147,25 +133,21 @@ async def run_job(text: str) -> FinalResponse:
     # Wall-clock deadline, so every stage can drop the job once nobody is waiting for it
     created_at = time.time()
     deadline = created_at + QUERY_TIMEOUT
-    alive = await get_live_replicas()
-    if not alive:
+    if not await live_llm_workers():
         raise HTTPException(status_code=503, detail="No LLM workers are available")
 
     job_id = str(uuid.uuid4())
-    replica = pick_replica(alive)
-    track(replica, +1)
     # Registered before the job is queued, so even an instant result finds its request
     pending[job_id] = asyncio.get_running_loop().create_future()
     try:
         job = {
-            "job_id": job_id, "query": text, "replica_index": replica,
+            "job_id": job_id, "query": text,
             "deadline": deadline, "created_at": created_at, "reply_to": REPLY_QUEUE,
         }
         await redis_client.rpush(ENCODER_QUEUE, json.dumps(job))
         result = await wait_for_result(job_id, start + QUERY_TIMEOUT)
     finally:
         pending.pop(job_id, None)
-        track(replica, -1)
 
     if result is None:
         raise HTTPException(status_code=504, detail="Job timed out before completion")
@@ -176,8 +158,7 @@ async def run_job(text: str) -> FinalResponse:
         answer=result["answer"],
         retrieved_docs=result.get("retrieved_docs", []),
         latency_ms=(time.monotonic() - start) * 1000,
-        # The retriever may have rerouted the job if the chosen worker went down
-        selected_replica=f"replica-{result.get('replica_index', replica) + 1}",
+        answered_by=result.get("worker_id", "unknown"),
     )
 
 
@@ -200,8 +181,11 @@ async def metrics():
         pipe = redis_client.pipeline()
         for queue in QUEUES:
             pipe.llen(queue)
-        for queue, length in zip(QUEUES, await pipe.execute()):
+        pipe.zcount(LLM_WORKERS, time.time() - HEARTBEAT_TTL, "+inf")
+        *lengths, workers = await pipe.execute()
+        for queue, length in zip(QUEUES, lengths):
             queue_length.labels(queue=queue).set(length)
+        llm_workers.set(workers)
     except RedisError as exc:
         print(f"Could not read queue lengths: {exc}")
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)

@@ -7,21 +7,6 @@ x-llm-env: &llm_env
   LLM_MODEL: ${LLM_MODEL:-}
   LLM_CONCURRENCY: ${LLM_CONCURRENCY:-4}  # jobs each worker runs at once
 
-x-llm-generator: &llm_generator
-  build: ./services/llm_generator
-  depends_on:
-    redis:
-      condition: service_healthy
-    mock_llm:
-      condition: service_healthy
-  restart: unless-stopped
-  healthcheck:
-    test: ["CMD", "curl", "-fsS", "http://localhost:8000/ready"]
-    interval: 15s
-    timeout: 5s
-    retries: 3
-    start_period: 20s
-
 # Health checks use /ready: a service is healthy once it can do its job, not just when
 # its process is up. See README, "Health checks".
 #
@@ -64,23 +49,33 @@ services:
       retries: 3
       start_period: 10s
 
-  llm_generator_1:
-    <<: *llm_generator
-    environment:
-      <<: *llm_env
-      REPLICA_INDEX: 0
-
-  llm_generator_2:
-    <<: *llm_generator
-    environment:
-      <<: *llm_env
-      REPLICA_INDEX: 1
+  # Any number of replicas: they share one queue and register themselves. Change the
+  # count with LLM_REPLICAS, or on the fly: docker compose up -d --scale llm_generator=4
+  llm_generator:
+    build: ./services/llm_generator
+    environment: *llm_env
+    deploy:
+      replicas: ${LLM_REPLICAS:-2}
+    depends_on:
+      redis:
+        condition: service_healthy
+      mock_llm:
+        condition: service_healthy
+    restart: unless-stopped
+    # Time to finish the jobs in progress when stopped or scaled down; jobs still
+    # unfinished after that are put back in the queue for another worker
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
   api_gateway:
     build: ./services/api_gateway
     environment:
       REDIS_HOST: redis
-      LLM_REPLICAS: 2 # must match the number of llm_generator services
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:

@@ -34,6 +34,11 @@ def result_of(r):
     return json.loads(raw) if raw else None
 
 
+def beat(r, worker="w1", age=0.0):
+    """Register an LLM worker whose last heartbeat was `age` seconds ago."""
+    r.zadd("llm:workers", {worker: time.time() - age})
+
+
 def finish_with(monkeypatch, gateway, result):
     async def wait(job_id, deadline):
         return result
@@ -41,32 +46,28 @@ def finish_with(monkeypatch, gateway, result):
     monkeypatch.setattr(gateway, "wait_for_result", wait)
 
 
-def test_gateway_picks_least_loaded_live_replica(gateway):
-    gateway.in_flight.update({0: 2, 1: 1})
-    assert gateway.pick_replica([0, 1]) == 1
-    assert gateway.pick_replica([0]) == 0
+def test_gateway_without_live_workers_returns_503(gateway):
+    client = TestClient(gateway.app)
+    assert client.post("/query", json={"query": "hi"}).status_code == 503
+    beat(gateway.test_redis, age=11)  # heartbeats stopped: no longer counts
+    assert client.post("/query", json={"query": "hi"}).status_code == 503
 
 
-def test_gateway_without_workers_returns_503(gateway):
-    assert TestClient(gateway.app).post("/query", json={"query": "hi"}).status_code == 503
-
-
-def test_gateway_queues_job_for_the_live_replica(gateway, monkeypatch):
-    gateway.test_redis.set("llm:alive:1", 1)
-    finish_with(monkeypatch, gateway, {"answer": "yes", "retrieved_docs": ["doc"]})
+def test_gateway_queues_the_job_and_reports_who_answered(gateway, monkeypatch):
+    beat(gateway.test_redis)
+    finish_with(monkeypatch, gateway, {"answer": "yes", "retrieved_docs": ["doc"], "worker_id": "w1"})
     response = TestClient(gateway.app).post("/query", json={"query": "hi"})
     assert response.status_code == 200
-    assert response.json()["selected_replica"] == "replica-2"
+    assert response.json()["answered_by"] == "w1"
     assert response.json()["retrieved_docs"] == ["doc"]
     job = json.loads(gateway.test_redis.lpop("job:encoder_in"))
-    assert (job["query"], job["replica_index"]) == ("hi", 1)
+    assert job["query"] == "hi"
     assert job["deadline"] > time.time() >= job["created_at"]
-    assert gateway.in_flight == {0: 0, 1: 0}
 
 
 def test_gateway_delivers_replies_to_waiting_requests(gateway, monkeypatch):
     monkeypatch.setattr(gateway, "QUERY_TIMEOUT", 5)
-    gateway.test_redis.set("llm:alive:0", 1)
+    beat(gateway.test_redis)
 
     def pipeline():
         """Stands in for the workers: answers each job on its reply list."""
@@ -92,36 +93,33 @@ def test_gateway_ignores_late_and_malformed_replies(gateway):
 
 
 def test_gateway_metrics_report_queue_lengths(gateway):
-    gateway.test_redis.rpush("job:llm_in:1", "a", "b")
+    gateway.test_redis.rpush("job:llm_in", "a", "b")
+    beat(gateway.test_redis, "w1")
+    beat(gateway.test_redis, "w2")
+    beat(gateway.test_redis, "gone", age=30)
     body = TestClient(gateway.app).get("/metrics").text
-    assert 'rag_queue_length{queue="job:llm_in:1"} 2.0' in body
+    assert 'rag_queue_length{queue="job:llm_in"} 2.0' in body
     assert 'rag_queue_length{queue="job:encoder_in"} 0.0' in body
-
-
-def test_gateway_reports_the_replica_that_answered(gateway, monkeypatch):
-    gateway.test_redis.set("llm:alive:0", 1)
-    finish_with(monkeypatch, gateway, {"answer": "yes", "replica_index": 1})
-    response = TestClient(gateway.app).post("/query", json={"query": "hi"})
-    assert response.json()["selected_replica"] == "replica-2"
+    assert "rag_llm_workers 2.0" in body
 
 
 @pytest.mark.parametrize("query", ["   ", "x" * 2001])
 def test_gateway_rejects_blank_and_huge_queries(gateway, query):
-    gateway.test_redis.set("llm:alive:0", 1)
+    beat(gateway.test_redis)
     assert TestClient(gateway.app).post("/query", json={"query": query}).status_code == 422
 
 
 def test_gateway_reports_stage_errors(gateway, monkeypatch):
-    gateway.test_redis.set("llm:alive:0", 1)
+    beat(gateway.test_redis)
     finish_with(monkeypatch, gateway, {"error": "boom"})
     response = TestClient(gateway.app).post("/query", json={"query": "hi"})
     assert (response.status_code, response.json()["detail"]) == (502, "boom")
 
 
 def test_gateway_times_out(gateway):
-    gateway.test_redis.set("llm:alive:0", 1)
+    beat(gateway.test_redis)
     assert TestClient(gateway.app).post("/query", json={"query": "hi"}).status_code == 504
-    assert gateway.in_flight == {0: 0, 1: 0}
+    assert gateway.pending == {}
 
 
 def make_qdrant(collection):
@@ -137,36 +135,25 @@ def make_qdrant(collection):
     return qdrant
 
 
-def test_retriever_routes_to_chosen_worker(load):
+def test_retriever_builds_the_prompt_for_the_shared_llm_queue(load):
     worker = load("services/retriever_service", "worker")
     r = fakeredis.FakeRedis(decode_responses=True)
-    r.set("llm:alive:0", 1)
-    r.set("llm:alive:1", 1)
+    beat(r)
     deadline = time.time() + 60
-    job = {"job_id": "a", "query": "q?", "vector": [1, 0], "replica_index": 1, "deadline": deadline,
-           "reply_to": REPLIES}
+    job = {"job_id": "a", "query": "q?", "vector": [1, 0], "deadline": deadline, "reply_to": REPLIES}
     worker.handle_job(r, make_qdrant(worker.QDRANT_COLLECTION), json.dumps(job))
-    out = json.loads(r.lpop("job:llm_in:1"))
+    out = json.loads(r.lpop("job:llm_in"))
     assert out["reply_to"] == REPLIES
     assert out["retrieved_docs"] == ["relevant"]
     assert "relevant" in out["prompt"] and out["prompt"].endswith("q?")
-    assert (out["replica_index"], out["deadline"]) == (1, deadline)
-
-
-def test_retriever_reroutes_when_chosen_worker_is_down(load):
-    worker = load("services/retriever_service", "worker")
-    r = fakeredis.FakeRedis(decode_responses=True)
-    r.set("llm:alive:0", 1)
-    job = {"job_id": "a", "query": "q?", "vector": [1, 0], "replica_index": 1}
-    worker.handle_job(r, make_qdrant(worker.QDRANT_COLLECTION), json.dumps(job))
-    assert r.llen("job:llm_in:1") == 0
-    assert json.loads(r.lpop("job:llm_in:0"))["replica_index"] == 0
+    assert out["deadline"] == deadline
 
 
 def test_retriever_fails_fast_without_workers(load):
     worker = load("services/retriever_service", "worker")
     r = fakeredis.FakeRedis(decode_responses=True)
-    job = {"job_id": "a", "query": "q?", "vector": [1, 0], "replica_index": 0, "reply_to": REPLIES}
+    beat(r, age=11)  # heartbeats stopped
+    job = {"job_id": "a", "query": "q?", "vector": [1, 0], "reply_to": REPLIES}
     worker.handle_job(r, make_qdrant(worker.QDRANT_COLLECTION), json.dumps(job))
     assert "No LLM workers" in result_of(r)["error"]
 
@@ -174,27 +161,27 @@ def test_retriever_fails_fast_without_workers(load):
 def test_retriever_finds_collection_through_alias(load):
     worker = load("services/retriever_service", "worker")
     r = fakeredis.FakeRedis(decode_responses=True)
-    r.set("llm:alive:0", 1)
+    beat(r)
     qdrant = make_qdrant("rag_v1")
     qdrant.update_collection_aliases(change_aliases_operations=[
         models.CreateAliasOperation(
             create_alias=models.CreateAlias(collection_name="rag_v1", alias_name=worker.QDRANT_COLLECTION)
         )
     ])
-    job = {"job_id": "a", "query": "q?", "vector": [1, 0], "replica_index": 0}
+    job = {"job_id": "a", "query": "q?", "vector": [1, 0]}
     worker.handle_job(r, qdrant, json.dumps(job))
-    assert json.loads(r.lpop("job:llm_in:0"))["retrieved_docs"] == ["relevant"]
+    assert json.loads(r.lpop("job:llm_in"))["retrieved_docs"] == ["relevant"]
 
 
 def test_every_stage_drops_expired_jobs(load, monkeypatch):
-    stale = {"job_id": "a", "query": "q", "vector": [1, 0], "prompt": "p", "replica_index": 0,
+    stale = {"job_id": "a", "query": "q", "vector": [1, 0], "prompt": "p", 
              "deadline": time.time() - 1, "reply_to": REPLIES}
 
     retriever = load("services/retriever_service", "worker")
     r = fakeredis.FakeRedis(decode_responses=True)
-    r.set("llm:alive:0", 1)
+    beat(r)
     retriever.handle_job(r, make_qdrant(retriever.QDRANT_COLLECTION), json.dumps(stale))
-    assert r.llen("job:llm_in:0") == 0 and result_of(r) is None
+    assert r.llen("job:llm_in") == 0 and result_of(r) is None
 
     llm = load("services/llm_generator", "worker")
     calls = []
@@ -221,7 +208,7 @@ def test_encoder_embeds_waiting_jobs_in_one_batch(load, monkeypatch):
     monkeypatch.setattr(encoder, "encode_batch", encode_batch)
     client = fakeredis.FakeAsyncRedis(decode_responses=True)
     deadline = time.time() + 60
-    jobs = [{"job_id": str(i), "query": "q" * i, "replica_index": 0, "deadline": deadline}
+    jobs = [{"job_id": str(i), "query": "q" * i, "deadline": deadline}
             for i in range(1, 5)]
     stale = {"job_id": "old", "query": "x", "deadline": time.time() - 1}
 
@@ -267,10 +254,60 @@ def test_workers_put_back_unfinished_jobs_after_a_crash(load):
     assert r.lrange(worker.QUEUE_IN, 0, -1) == ["interrupted", "newer"]
 
 
+def test_llm_workers_put_back_the_jobs_of_dead_workers(load):
+    worker = load("services/llm_generator", "worker")
+    r = fakeredis.FakeRedis(decode_responses=True)
+    r.rpush(worker.QUEUE_IN, "new")
+    r.rpush(worker.PROCESSING_PREFIX + "dead", "d1", "d2")
+    r.rpush(worker.PROCESSING_PREFIX + "alive", "a1")
+    r.rpush(worker.PROCESSING, "mine")
+    beat(r, "dead", age=30)
+    beat(r, "alive")
+    beat(r, worker.WORKER_ID, age=30)  # only cut off from Redis: never reaps itself
+    worker.reap_dead_workers(r)
+    assert r.lrange(worker.QUEUE_IN, 0, -1) == ["d1", "d2", "new"]  # oldest first
+    assert r.lrange(worker.PROCESSING_PREFIX + "alive", 0, -1) == ["a1"]
+    assert r.lrange(worker.PROCESSING, 0, -1) == ["mine"]
+    assert set(r.zrange("llm:workers", 0, -1)) == {"alive", worker.WORKER_ID}
+
+
+def test_llm_worker_finishes_its_jobs_and_unregisters_when_stopped(load, monkeypatch):
+    worker = load("services/llm_generator", "worker")
+    server = fakeredis.FakeServer()
+    r = fakeredis.FakeRedis(server=server, decode_responses=True)
+    monkeypatch.setattr(worker, "connect", lambda: fakeredis.FakeRedis(server=server, decode_responses=True))
+    monkeypatch.setattr(worker, "start_http_server", lambda port: None)
+    monkeypatch.setattr(worker.signal, "signal", lambda *args: None)  # only allowed on the main thread
+    monkeypatch.setattr(worker, "BLOCK_SECONDS", 0.2)
+    monkeypatch.setattr(worker, "CONCURRENCY", 2)
+    started = threading.Event()
+
+    def slow_generate(prompt, job_id, deadline):
+        started.set()
+        time.sleep(0.5)
+        return f"answer to {prompt}"
+
+    monkeypatch.setattr(worker, "generate", slow_generate)
+    main = threading.Thread(target=worker.main)
+    main.start()
+    r.rpush(worker.QUEUE_IN, json.dumps({"job_id": "a", "prompt": "p", "reply_to": REPLIES}))
+    assert started.wait(5)
+    assert worker.WORKER_ID in r.zrange("llm:workers", 0, -1)
+
+    worker.stop()  # what SIGTERM calls, while job "a" is still running
+    r.rpush(worker.QUEUE_IN, "left for another worker")
+    main.join(5)
+    assert not main.is_alive()
+    assert result_of(r)["answer"] == "answer to p"  # the running job was finished
+    assert r.lrange(worker.QUEUE_IN, 0, -1) == ["left for another worker"]
+    assert r.zrange("llm:workers", 0, -1) == []  # unregistered
+    assert r.llen(worker.PROCESSING) == 0
+
+
 def test_retriever_reports_missing_collection(load):
     worker = load("services/retriever_service", "worker")
     r = fakeredis.FakeRedis(decode_responses=True)
-    job = {"job_id": "a", "query": "q?", "vector": [1, 0], "replica_index": 0, "reply_to": REPLIES}
+    job = {"job_id": "a", "query": "q?", "vector": [1, 0], "reply_to": REPLIES}
     worker.handle_job(r, QdrantClient(":memory:"), json.dumps(job))
     assert "Run the ingestion" in result_of(r)["error"]
 
@@ -286,7 +323,7 @@ def test_llm_worker_reports_failures_as_errors(load, monkeypatch):
     worker.handle_job(r, json.dumps({"job_id": "a", "prompt": "p", "reply_to": REPLIES}))
     result = result_of(r)
     assert "HTTP 500" in result["error"] and "answer" not in result
-    assert result["replica_index"] == worker.REPLICA_INDEX
+    assert result["worker_id"] == worker.WORKER_ID
 
 
 class Reply:
@@ -530,7 +567,10 @@ def test_llm_generator_is_ready_while_its_worker_sends_heartbeats(load, monkeypa
     client = TestClient(app.app)
     assert failing(client.get("/ready")) == {"queue_worker"}
 
-    asyncio.run(redis_client.set(f"llm:alive:{app.REPLICA_INDEX}", 1))
+    asyncio.run(redis_client.zadd("llm:workers", {app.WORKER_ID: time.time() - 11}))
+    assert failing(client.get("/ready")) == {"queue_worker"}  # heartbeats stopped
+
+    asyncio.run(redis_client.zadd("llm:workers", {app.WORKER_ID: time.time()}))
     assert client.get("/ready").status_code == 200
 
     mock_up = False

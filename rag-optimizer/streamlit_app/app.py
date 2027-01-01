@@ -58,7 +58,7 @@ def ask(query: str) -> dict:
         "content": data.get("answer", ""),
         "sources": data.get("retrieved_docs", []),
         "latency_ms": data.get("latency_ms"),
-        "replica": data.get("selected_replica"),
+        "worker": data.get("answered_by"),
     }
 
 
@@ -81,7 +81,7 @@ def show(message: dict) -> None:
         else:
             st.caption("No matching passages were found in the documents.")
         if message.get("latency_ms") is not None:
-            st.caption(f"{message['latency_ms']:.0f} ms · answered by {message['replica']}")
+            st.caption(f"{message['latency_ms']:.0f} ms · answered by worker {message['worker']}")
 
 
 with st.sidebar:
